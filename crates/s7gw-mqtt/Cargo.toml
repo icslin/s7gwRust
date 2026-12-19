@@ -1,0 +1,13 @@
+[package]
+name = "s7gw-mqtt"
+version = "0.2.0"
+edition = "2021"
+description = "s7gw 的 MQTT 上报与下发（rumqttc）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio = { workspace = true, features = ["fs"] }
+serde_json = { workspace = true }
+rumqttc = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }

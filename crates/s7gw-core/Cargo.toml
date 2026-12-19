@@ -1,0 +1,13 @@
+[package]
+name = "s7gw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "点位模型 / 地址解析 / 字节编解码 / 配置解析（与原 Python 版行为对齐）"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+encoding_rs.workspace = true
+tracing.workspace = true

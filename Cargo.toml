@@ -1,0 +1,61 @@
+# =============================================================
+# 西门子 S7 协议转换工具 —— Rust 重构版（M1：S7 读写 + 点位转换）
+# 工作区结构：
+#   crates/s7gw-core  业务核心：数据类型、点位表、地址解析、字节编解码、配置
+#   crates/s7gw-s7    S7 协议栈：TPKT / COTP / S7comm 客户端（纯 Rust，无 FFI）
+#   crates/s7gw-cli   命令行：check / read / watch / write
+# 后续 M2+ 在同一工作区追加 s7gw-modbus / s7gw-iec104 / s7gw-mqtt / s7gw-web
+# =============================================================
+[workspace]
+members = [
+    "crates/s7gw-core",
+    "crates/s7gw-s7",
+    "crates/s7gw-modbus",
+    "crates/s7gw-mqtt",
+    "crates/s7gw-web",
+    "crates/s7gw-iec104",
+    "crates/s7gw-store",
+    "crates/s7gw-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.9.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "io-util",
+    "signal",
+    "fs",
+    "process",
+] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+# ---- M2 协议服务 ----
+rumqttc = "0.25"
+# ws：实时数据页用 WebSocket 推送，不再靠前端每秒轮询
+axum = { version = "0.8", features = ["ws"] }
+# ---- M3：历史归档（rusqlite 的 bundled 特性自带 SQLite C 源码并静态编译进 exe，
+#      现场不用另外装 sqlite3.dll，这一点比动态链接重要得多）----
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 发布配置：单文件静态 exe，体积与启动速度优先
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

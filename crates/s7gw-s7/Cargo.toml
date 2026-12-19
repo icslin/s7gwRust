@@ -1,0 +1,12 @@
+[package]
+name = "s7gw-s7"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "西门子 S7 通讯协议栈（ISO-on-TCP / COTP / S7comm），纯 Rust 实现"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

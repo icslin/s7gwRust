@@ -1,0 +1,18 @@
+[package]
+name = "s7gw-web"
+version = "0.2.0"
+edition = "2021"
+description = "s7gw 的 WebAPI（axum）：对外 /get /set /points /health + 内置四页面 + WebSocket"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+s7gw-store = { path = "../s7gw-store" }
+# 远程操作台页要复用 MQTT 那条链路去操作别的网关（不引它就得在 Web 里重复实现一遍 MQTT）
+s7gw-mqtt = { path = "../s7gw-mqtt" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }
+encoding_rs = { workspace = true }
+tracing = { workspace = true }
+# WebSocket 帧时间戳（"更新于 12:34:56"）用本地时间
+chrono = { workspace = true }

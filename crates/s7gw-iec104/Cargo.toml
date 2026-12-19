@@ -1,0 +1,11 @@
+[package]
+name = "s7gw-iec104"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "IEC 60870-5-104 从站（遥测/遥信上送 + 总召唤 + 遥控/设定值下发）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }

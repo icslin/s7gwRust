@@ -1,0 +1,10 @@
+[package]
+name = "s7gw-modbus"
+version = "0.2.0"
+edition = "2021"
+description = "s7gw 的 Modbus TCP 从站（手写 MBAP/PDU，无第三方 Modbus 依赖）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }

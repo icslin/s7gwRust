@@ -1,0 +1,13 @@
+[package]
+name = "s7gw-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite 历史归档与查询（按 PLC 分库、按 CSV 第 7 列分表、按月归档）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+rusqlite = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }

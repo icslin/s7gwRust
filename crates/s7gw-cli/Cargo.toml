@@ -1,0 +1,25 @@
+[package]
+name = "s7gw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "命令行入口：check / read / watch / write / serve"
+
+[[bin]]
+name = "s7gw"
+path = "src/main.rs"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+s7gw-s7 = { path = "../s7gw-s7" }
+s7gw-modbus = { path = "../s7gw-modbus" }
+s7gw-mqtt = { path = "../s7gw-mqtt" }
+s7gw-web = { path = "../s7gw-web" }
+s7gw-iec104 = { path = "../s7gw-iec104" }
+s7gw-store = { path = "../s7gw-store" }
+tokio.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true

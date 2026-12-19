@@ -1,0 +1,1 @@
+s7gw.exe watchdog -c config.ini --delay 2

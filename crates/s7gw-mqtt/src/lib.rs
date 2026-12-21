@@ -55,6 +55,11 @@ pub use remote::RemoteHub;
 
 /// 发布循环的 tick 间隔（只用来判断"到没到上报时刻"，不等于上报频率）
 const TICK: Duration = Duration::from_millis(100);
+/// 变化上报模式（`上报间隔 = 0`）下在线心跳的固定周期
+///
+/// 间隔为 0 时没有"定时全量"这个节拍了，但心跳不能停：操作台的在线判断靠 retained
+/// 心跳刷新，停发会被当成离线。固定 30 秒足够（原版变化上报也是这个量级）。
+const STATE_GAP: Duration = Duration::from_secs(30);
 /// 断线后**首次**重连等待（之后每次翻倍，见 [`backoff`]）
 const RECONNECT_MIN: Duration = Duration::from_secs(5);
 /// 退避上限：链路长时间不通时最多每分钟试一次，别每 5 秒刷两条日志
@@ -232,12 +237,19 @@ impl MqttConfig {
             Some(v) if !v.eq_ignore_ascii_case("default") => v,
             _ => format!("{}-{}", device_id, short_rand()),
         };
-        let interval = Duration::from_secs_f64(
-            text(cfg, "上报间隔")
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(5.0)
-                .max(0.2),
-        );
+        // 上报间隔：**0 = 只做变化上报**（不再定时全量），>0 = 按该秒数定时全量（v0.9.1）
+        //
+        // 以前这里 `.max(0.2)` 会把 0 抬成 0.2 秒，等于"每 200ms 发一帧全量"，
+        // 千点位点表在弱网下直接把 broker 打爆。现在 0 有了明确语义：
+        // 只在本轮快照里确实有点位变化时才发一帧（原版 `Mqtt_Server` 的"变化即发"）。
+        let raw_interval = text(cfg, "上报间隔")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(5.0);
+        let interval = if raw_interval <= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(raw_interval.max(0.2))
+        };
         // 单包上限：rumqttc 自带 10KB 的发送上限，点表上千个点位时一帧就 30KB+，
         // 会报 "greater than the broker's maximum packet size of: 10240"（其实是客户端自己的限制）。
         let max_packet = cfg
@@ -677,16 +689,26 @@ async fn session(
     }));
 
     let mut tick = tokio::time::interval(TICK);
+    // 首轮立即发：全量模式下 last_full 回拨一个周期；变化模式下这两个值只用于心跳
     let mut last_full = Instant::now() - cfg.interval; // 首轮立即全量
-    let mut last_state = Instant::now() - cfg.interval; // 首轮立即发心跳
+    let mut last_state = Instant::now()
+        - if cfg.interval.is_zero() {
+            STATE_GAP
+        } else {
+            cfg.interval
+        }; // 首轮立即发心跳
     // 启动信息只在首次连的时候打一次；重连时改成 DEBUG，否则网络差时两行一刷
     let banner = format!(
-        "MQTT 开始发布：{}:{} 发布 {}，订阅 {}，全量间隔 {:?}，单包上限 {}B{}",
+        "MQTT 开始发布：{}:{} 发布 {}，订阅 {}，{}，单包上限 {}B{}",
         cfg.host,
         cfg.port,
         cfg.pub_topic,
         sub_topics.join(" / "),
-        cfg.interval,
+        if cfg.interval.is_zero() {
+            "仅变化上报（上报间隔 = 0）".to_string()
+        } else {
+            format!("全量间隔 {:?}", cfg.interval)
+        },
         cfg.max_packet,
         if cfg.chunk_bytes > 0 {
             format!("，超过 {}B 自动分片", cfg.chunk_bytes)
@@ -731,24 +753,37 @@ async fn session(
             }
 
             _ = tick.tick() => {
-                // 只做"按上报间隔全量上报"（原版的语义），不做变化上报：
-                // 订阅端按固定节奏收一帧完整数据，时序稳定；变化上报会和全量帧混在
-                // 同一条 JSON 里（缺字段），上位机解析反而要区分两种报文，得不偿失。
+                // 两种上报节奏（v0.9.1）：
+                // - `上报间隔 > 0`：按该节奏发**全量**帧，订阅端时序稳定，这是原版语义；
+                // - `上报间隔 = 0`：只发**变化**帧——本轮快照里确实有点位变了才发，
+                //   报文只带变了的点位（`json_values(true)`），点表大、变化少时能省掉
+                //   绝大部分流量；没有任何变化时 `json_values(true)` 返回 `{}`，直接不发。
+                // 两种模式下**心跳**固定 STATE_GAP 一次，避免间隔配成 0 后心跳僵在那一刻、
+                // 操作台把在线设备误判成离线。
                 let now = Instant::now();
-                if now.duration_since(last_full) >= cfg.interval {
-                    let body = gw.json_values(false);
-                    last_full = now;
-                    if let Err(e) = publish_snapshot(&client, cfg, &body).await {
-                        if pub_warned {
-                            debug!("MQTT 发布仍失败: {e}");
-                        } else {
-                            warn!("MQTT 发布失败: {e}");
-                            pub_warned = true;
-                        }
+                // 写成功回执（v0.9.2）：与上报间隔无关——PLC 一确认就把被写的点单独发一帧，
+                // 同拍内多个点、多台 PLC 会打包进同一帧。上位机据此能确认"确实写进去了"。
+                let wb = gw.take_write_backs();
+                if wb.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                    emit(&client, cfg, &wb, &mut pub_warned).await;
+                }
+                if cfg.interval.is_zero() {
+                    let body = gw.json_values(true);
+                    if body != "{}" {
+                        emit(&client, cfg, &body, &mut pub_warned).await;
                     }
+                } else if now.duration_since(last_full) >= cfg.interval {
+                    last_full = now;
+                    let body = gw.json_values(false);
+                    emit(&client, cfg, &body, &mut pub_warned).await;
                 }
                 // 在线心跳（retained）：操作台一订阅就知道有哪些设备、谁在线
-                if now.duration_since(last_state) >= cfg.interval {
+                let state_gap = if cfg.interval.is_zero() {
+                    STATE_GAP
+                } else {
+                    cfg.interval
+                };
+                if now.duration_since(last_state) >= state_gap {
                     last_state = now;
                     // admin：本机是否开放远程管理。心跳与这个开关无关（不开也能被看到在线），
                     // 带上它，操作台就能把"在线但不可管"直接标在列表里，而不是等 8 秒超时。
@@ -811,6 +846,20 @@ fn parse_restart(raw: &str, pw: Option<&str>) -> Result<(), String> {
 ///
 /// 订阅端按 `i` 拼回去即可（`n` 是这一帧的总包数）；只有一包时仍然是原来的扁平 JSON，
 /// 老的上位机不改也不会坏。
+/// 发一帧数据，并把"发布失败"的日志降噪
+///
+/// 链路差时发布失败会连续出现，本轮第一次 WARN、之后 DEBUG（和会话层的降噪一致）。
+async fn emit(client: &AsyncClient, cfg: &MqttConfig, body: &Value, warned: &mut bool) {
+    if let Err(e) = publish_snapshot(client, cfg, body).await {
+        if *warned {
+            debug!("MQTT 发布仍失败: {e}");
+        } else {
+            warn!("MQTT 发布失败: {e}");
+            *warned = true;
+        }
+    }
+}
+
 async fn publish_snapshot(client: &AsyncClient, cfg: &MqttConfig, body: &Value) -> Result<(), String> {
     let limit = cfg.chunk_limit();
     let flat = render(&cfg.template, body);

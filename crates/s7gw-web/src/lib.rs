@@ -1288,8 +1288,13 @@ async fn api_history(
     let offset = get("offset").parse::<usize>().unwrap_or(0);
     let (db, table, from, to) = (get("db"), get("table"), get("from"), get("to"));
 
-    // 先算总数（页面要"共 N 条"和总页数）；算失败不影响拿数据
-    let total = arch.count(&db, &table, &from, &to).ok();
+    // 先算总数（页面要"共 N 条"和总页数）；算失败不影响拿数据。
+    // v0.9.2：历史页切表时只要列名（`count=0`），不必为一次列表问价去扫全表。
+    let total = if get("count").trim() == "0" {
+        None
+    } else {
+        arch.count(&db, &table, &from, &to).ok()
+    };
     match arch.query_page(&db, &table, &from, &to, limit, offset) {
         Ok((columns, rows)) => Json(json!({
             "columns": columns,
@@ -1389,7 +1394,20 @@ async fn api_export(State(st): State<AppState>, Query(q): Query<HashMap<String, 
     };
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
     let limit = get("limit").parse::<usize>().unwrap_or(100_000);
-    match arch.export_csv(&get("db"), &get("table"), &get("from"), &get("to"), limit) {
+    // v0.9.1：只导出页面上勾选的列；`fields` 缺省/空 = 全部列（兼容旧链接与手工调用）
+    let fields: Vec<String> = get("fields")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match arch.export_csv(
+        &get("db"),
+        &get("table"),
+        &get("from"),
+        &get("to"),
+        &fields,
+        limit,
+    ) {
         Ok(csv) => {
             let name = format!(
                 "{}_{}.csv",

@@ -16,7 +16,7 @@
 //! 本层不依赖 tokio：写出口是 [`WriteSink`] trait，由 CLI 用 tokio 通道实现。
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::codec::Value;
 use crate::mbmap::MbMap;
@@ -63,7 +63,20 @@ pub struct PlcState {
     mb: MbMap,
     snap: RwLock<Arc<Snapshot>>,
     sink: Arc<dyn WriteSink>,
+    /// 写入成功、等待上送的点位：`(点位下标, PLC 实际写入的值)`
+    ///
+    /// 现场痛点（v0.9.2）：组态/上位机发下去一条写指令，MQTT 侧可能**一帧都没有**——
+    /// 定时全量模式下要等下一周期，变化上报模式下新值恰好等于旧值时永远不发，
+    /// 于是"到底写进去没有"只能跑现场看。这里在写成功后记一笔，MQTT 发布循环下一拍
+    /// 就单独发一帧只含被写的点；同一次批量写入的多个点会被打包进同一帧。
+    write_back: Mutex<Vec<(usize, Value)>>,
 }
+
+/// 待上送写回的队列上限
+///
+/// MQTT 没连上时没人来取，队列会一直涨。256 条已经远超"一次批量写"的量，
+/// 超了就丢最旧的——写回只是回执，丢了不影响 PLC 里的值。
+const WRITE_BACK_MAX: usize = 256;
 
 impl PlcState {
     /// 构造（初始快照为"离线、全 None"）
@@ -85,6 +98,7 @@ impl PlcState {
             mb,
             snap: RwLock::new(snap),
             sink,
+            write_back: Mutex::new(Vec::new()),
         }
     }
 
@@ -135,6 +149,28 @@ impl PlcState {
         if let Some(slot) = snap.values.get_mut(idx) {
             *slot = Some(value);
         }
+    }
+
+    /// 记下"这个点写成功了"（由 CLI 的单写任务在 PLC 确认后调用）
+    pub fn push_write_back(&self, idx: usize, value: Value) {
+        let mut g = match self.write_back.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.push((idx, value));
+        if g.len() > WRITE_BACK_MAX {
+            let extra = g.len() - WRITE_BACK_MAX;
+            g.drain(0..extra);
+        }
+    }
+
+    /// 取走待上送的写回记录（取完即清空）
+    pub fn take_write_back(&self) -> Vec<(usize, Value)> {
+        let mut g = match self.write_back.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        std::mem::take(&mut *g)
     }
 
     /// 提交一次写（权限、区域、数值范围都在这里先拦一遍，再入队）
@@ -240,6 +276,22 @@ impl Gateway {
         serde_json::Value::Object(map)
     }
 
+    /// 取出所有 PLC 累积的"写成功待上送"点位，拼成一帧 `{"plc@点位": 值}`
+    ///
+    /// 一次 take 就把全部清空：同一拍内**多台 PLC、多个点**的写回会打包成一帧发出，
+    /// 而不是一个点一帧。没有待发内容时返回空对象，调用方据此跳过发包。
+    pub fn take_write_backs(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for st in &self.plcs {
+            for (idx, v) in st.take_write_back() {
+                if let Some(p) = st.table().points.get(idx) {
+                    map.insert(p.full_name(&st.table.plc_name), v.to_json());
+                }
+            }
+        }
+        serde_json::Value::Object(map)
+    }
+
     /// 是否所有 PLC 都离线（健康检查用）
     pub fn online_count(&self) -> (usize, usize) {
         let online = self
@@ -310,5 +362,59 @@ mod tests {
         let b = st.snapshot();
         assert_eq!(Arc::strong_count(&a), 3); // 锁里一份 + a + b
         assert!(!b.online);
+    }
+
+    /// v0.9.2：写成功的点要攒起来，一次 take 打包成 `{"plc@点位": 值}` 并清空
+    #[test]
+    fn write_back_is_batched_and_drained() {
+        use crate::address::{Address, Area};
+        use crate::dtype::DataType;
+        use crate::point::{Access, PointDef};
+        let table = Arc::new(PointTable {
+            plc_name: "p1".to_string(),
+            mb_id: 1,
+            points: vec![
+                PointDef {
+                    index: 0,
+                    name: "整数0".to_string(),
+                    dtype: DataType::Int,
+                    addr: Address {
+                        area: Area::Db(1),
+                        byte: 0,
+                        bit: None,
+                    },
+                    access: Access::ReadWrite,
+                    ioa: None,
+                    archive_table: None,
+                },
+                PointDef {
+                    index: 1,
+                    name: "布尔0".to_string(),
+                    dtype: DataType::Bool,
+                    addr: Address {
+                        area: Area::Db(1),
+                        byte: 2,
+                        bit: Some(0),
+                    },
+                    access: Access::ReadWrite,
+                    ioa: None,
+                    archive_table: None,
+                },
+            ],
+            blocks: Vec::new(),
+            block_limit: 0,
+            source: std::path::PathBuf::from("x.csv"),
+        });
+        let st = Arc::new(PlcState::new(table, Arc::new(NullSink)));
+        let gw = Gateway::new(vec![Arc::clone(&st)]);
+
+        st.push_write_back(0, Value::I16(4321));
+        st.push_write_back(1, Value::Bool(true));
+        let frame = gw.take_write_backs();
+        assert_eq!(frame["p1@整数0"], serde_json::json!(4321));
+        // 布尔对外一直是 1/0（和全量帧、原版一致，不是 true/false）
+        assert_eq!(frame["p1@布尔0"], serde_json::json!(1));
+        // 取完即清空：下一拍不会再发一遍
+        assert_eq!(gw.take_write_backs().as_object().unwrap().len(), 0);
     }
 }

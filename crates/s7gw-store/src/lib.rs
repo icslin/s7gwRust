@@ -159,6 +159,39 @@ pub struct Archiver {
     last_flush_secs: std::sync::atomic::AtomicU64,
 }
 
+/// 排序：历史页要"时间早的排在最前"，导出 CSV 也一样（v0.9.2）
+///
+/// 以前是 `ORDER BY id DESC`（最新在前）。现在按 `(record_date, record_time)` 升序，
+/// 末尾再带 `id` 兜底——补写历史数据时 id 顺序可能和时间不一致，只按 id 排会窜行。
+/// 索引见 `ensure_table` 里的 `idx_time_*`。
+fn order_clause() -> &'static str {
+    " ORDER BY record_date ASC, record_time ASC, id ASC"
+}
+
+/// 时间条件补齐到"整秒/整分钟/整天"，否则字符串比较会把边界算错
+///
+/// 现场现象：结束时间只填到分钟（`2026-12-19 11:44`）时，
+/// `(record_date||' '||record_time) <= '2026-12-19 11:44'` 只匹配该分钟的 00 秒，
+/// 这一分钟里后面的数据全被漏掉，看上去像"没按选中的时间段查"。
+/// 规则：`end = true` 补到区间末尾（:59 / 23:59:59），否则补到起点（:00 / 00:00:00）。
+fn norm_time(s: &str, end: bool) -> String {
+    let s = s.replace('T', " ");
+    let s = s.trim();
+    let tail = if end { "59" } else { "00" };
+    let n = s.chars().count();
+    match n {
+        // YYYY-MM-DD
+        10 => format!(
+            "{s} {}",
+            if end { "23:59:59" } else { "00:00:00" }
+        ),
+        // YYYY-MM-DD HH:MM
+        16 => format!("{s}:{tail}"),
+        // YYYY-MM-DD HH:MM:SS（原样）
+        _ => s.to_string(),
+    }
+}
+
 impl Archiver {
     /// 新建（自动建根目录与 `归档` 子目录）
     pub fn new(root: impl AsRef<Path>) -> std::io::Result<Self> {
@@ -538,7 +571,7 @@ impl Archiver {
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
         }
-        sql.push_str(" ORDER BY id DESC");
+        sql.push_str(order_clause());
         sql.push_str(&format!(
             " LIMIT {} OFFSET {}",
             limit.clamp(1, 100_000),
@@ -690,37 +723,55 @@ impl Archiver {
         let mut vals: Vec<String> = Vec::new();
         if !from.trim().is_empty() {
             conds.push("(record_date || ' ' || record_time) >= ?");
-            vals.push(from.trim().to_string());
+            vals.push(norm_time(from.trim(), false));
         }
         if !to.trim().is_empty() {
             conds.push("(record_date || ' ' || record_time) <= ?");
-            vals.push(to.trim().to_string());
+            vals.push(norm_time(to.trim(), true));
         }
         (conds.join(" AND "), vals)
     }
 
     /// 导出 CSV 文本（UTF-8，含 BOM 让 Excel 正确识别中文）
+    ///
+    /// `fields` 为空 = 导出全部列；非空时**只导出这些列**（按表结构顺序，不按传入顺序）。
+    /// v0.9.1：页面上只勾了几个字段却导出整张表，现场没法直接用，加了这个过滤。
+    /// 过滤放在内存里做而不是拼进 SQL：列名可能带 `.`、空格、`#`，拼 SQL 反而更容易出错，
+    /// 而且 `query()` 本来就要读全行，少几列对内存没有意义。
     pub fn export_csv(
         &self,
         db: &str,
         table: &str,
         from: &str,
         to: &str,
+        fields: &[String],
         limit: usize,
     ) -> Result<String, String> {
         let (cols, rows) = self.query(db, table, from, to, limit)?;
+        // 选中列在结果集里的下标（保持表结构顺序）
+        let keep: Vec<usize> = if fields.is_empty() {
+            (0..cols.len()).collect()
+        } else {
+            cols.iter()
+                .enumerate()
+                .filter(|(_, c)| fields.iter().any(|f| f.as_str() == c.as_str()))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let out_cols: Vec<&str> = keep.iter().map(|i| cols[*i].as_str()).collect();
         let mut s = String::from("\u{feff}");
-        s.push_str(&cols.join(","));
+        s.push_str(&out_cols.join(","));
         s.push_str("\r\n");
         for row in rows {
-            let line: Vec<String> = row
-                .into_iter()
-                .map(|c| match c {
-                    Some(v) if v.contains(',') || v.contains('"') => {
-                        format!("\"{}\"", v.replace('"', "\"\""))
+            let line: Vec<String> = keep
+                .iter()
+                .map(|i| row.get(*i).cloned().flatten().unwrap_or_default())
+                .map(|c| {
+                    if c.contains(',') || c.contains('"') || c.contains('\n') || c.contains('\r') {
+                        format!("\"{}\"", c.replace('"', "\"\""))
+                    } else {
+                        c
                     }
-                    Some(v) => v,
-                    None => String::new(),
                 })
                 .collect();
             s.push_str(&line.join(","));
@@ -1109,9 +1160,63 @@ mod tests {
         assert_eq!(rows[0][1].as_deref(), Some("2026-12-17"));
         assert_eq!(rows[0][3].as_deref(), Some("18.6"));
         // CSV 带 BOM，Excel 打开不乱码
-        let csv = arch.export_csv("PLC1", "制冷主机", "", "", 10).unwrap();
+        let csv = arch
+            .export_csv("PLC1", "制冷主机", "", "", &[], 10)
+            .unwrap();
         assert!(csv.starts_with('\u{feff}'));
         assert!(csv.contains("温度.主机"));
+        // v0.9.1：只导出勾选的列（含 id，页面上"只看时间"就是这三列）
+        let csv = arch
+            .export_csv(
+                "PLC1",
+                "制冷主机",
+                "",
+                "",
+                &["record_time".to_string(), "流量#进水".to_string()],
+                10,
+            )
+            .unwrap();
+        let head = csv.lines().next().unwrap().trim_start_matches('\u{feff}');
+        assert_eq!(head, "record_time,流量#进水");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_and_export_are_ascending() {
+        // v0.9.2：历史页与导出都要求"时间早的在前"
+        let dir = std::env::temp_dir().join("s7gw_store_asc");
+        let _ = std::fs::remove_dir_all(&dir);
+        let arch = Archiver::new(&dir).unwrap();
+        {
+            let mut guard = arch.lock();
+            let conn = arch.conn("PLC1", &mut guard).unwrap();
+            ensure_table(conn, "表1", &["温度"]).unwrap();
+            for t in ["10:00:03", "10:00:01", "10:00:02"] {
+                conn.execute(
+                    &format!("INSERT INTO \"表1\" (record_date, record_time, \"温度\") VALUES ('2026-12-19','{t}','1')"),
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let (_, rows) = arch.query("PLC1", "表1", "", "", 10).unwrap();
+        let times: Vec<&str> = rows.iter().map(|r| r[2].as_deref().unwrap_or("")).collect();
+        assert_eq!(times, vec!["10:00:01", "10:00:02", "10:00:03"]);
+        let csv = arch.export_csv("PLC1", "表1", "", "", &[], 10).unwrap();
+        let first = csv.lines().nth(1).unwrap();
+        assert!(first.contains("10:00:01"), "导出的第一行应该是最早的数据：{first}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_time_fills_missing_seconds() {
+        // 只填到分钟/日期时补齐边界，否则字符串比较会漏掉区间内后面的数据
+        assert_eq!(norm_time("2026-12-19 11:44", false), "2026-12-19 11:44:00");
+        assert_eq!(norm_time("2026-12-19 11:44", true), "2026-12-19 11:44:59");
+        assert_eq!(norm_time("2026-12-19", false), "2026-12-19 00:00:00");
+        assert_eq!(norm_time("2026-12-19", true), "2026-12-19 23:59:59");
+        assert_eq!(norm_time("2026-12-19 11:44:36", true), "2026-12-19 11:44:36");
+        // 前端 datetime-local 传的是 T 分隔，这里顺手兼容
+        assert_eq!(norm_time("2026-12-19T11:44", true), "2026-12-19 11:44:59");
     }
 }

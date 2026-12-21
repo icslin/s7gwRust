@@ -224,7 +224,9 @@ fn main() {
     //    以后再加子命令很容易把 1MB 顶穿（现场表现就是刚打完启动日志就
     //    `thread 'main' has overflowed its stack`，看着像配置/日志坏了）；
     // 2. 线程名 `s7gw-main` 会出现在崩溃信息里，一眼能分清是主逻辑还是 tokio 工作线程。
-    let code = {
+    // 启动失败时还要知道配置在哪，暂停后才能提示"改哪个文件"、才能轮询"是否已修好"
+    let cfg_path = cli.config.clone();
+    let (code, fatal) = {
         let spawned = std::thread::Builder::new()
             .name("s7gw-main".to_string())
             .stack_size(MAIN_STACK)
@@ -232,27 +234,92 @@ fn main() {
             .spawn(move || run(cli).map_err(|e| e.to_string()));
         match spawned {
             Ok(h) => match h.join() {
-                Ok(Ok(())) => 0,
+                Ok(Ok(())) => (0, None),
                 Ok(Err(e)) => {
                     error!("{e}");
                     logging::console_print(&format!("错误: {e}\n"));
-                    1
+                    (1, Some(e))
                 }
                 Err(_) => {
                     // 子线程 panic：tracing 已经把 panic 信息打到 run.log 了
-                    logging::console_print("错误: 运行线程异常退出（panic），详见 logs/run.log\n");
-                    2
+                    let msg = "运行线程异常退出（panic），详见 logs/run.log".to_string();
+                    logging::console_print(&format!("错误: {msg}\n"));
+                    (2, Some(msg))
                 }
             },
             Err(e) => {
                 let msg = format!("创建运行线程失败: {e}");
                 error!("{msg}");
                 logging::console_print(&format!("错误: {msg}\n"));
-                3
+                (3, Some(msg))
             }
         }
     };
-    std::process::exit(code);
+    // 致命错误不直接退：控制台停住给现场看，托管场景挂起等配置修好（v0.9.1）
+    match fatal {
+        Some(msg) => std::process::exit(hold_on_error(&msg, &cfg_path)),
+        None => std::process::exit(code),
+    }
+}
+
+/// 启动期致命错误时"暂停"而不是直接退出（v0.9.1）
+///
+/// 现场两个痛点：
+/// 1. 双击 exe 运行时，配置/点表写错 → 窗口一闪就没了，屏幕上什么也看不到，
+///    只能靠人去翻 logs/run.log；
+/// 2. 被看门狗（`s7gw watchdog`）或 systemd 托管时，进程退出就会被立刻拉起，
+///    配置一直错就变成"每 3 秒重启一次"的刷屏循环，日志滚得飞快。
+///
+/// 所以分两条路：
+/// - **有控制台**（双击、在 cmd 里跑）：错误留在屏幕上，按回车才退出；
+/// - **无控制台**（服务、看门狗、输出重定向）：进程保持存活（看门狗看到它活着就不会
+///   再拉一个），每 15 秒校验一次"配置 + 点表"是否能读通，修好后退出 0 交给托管者
+///   重新拉起——现场改完 config.ini 自动恢复，不用手动干预，也不刷日志。
+fn hold_on_error(msg: &str, cfg: &std::path::Path) -> i32 {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if interactive {
+        logging::console_print(&format!(
+            "\n程序启动失败，窗口先不关闭。\n  错误: {msg}\n  修改 {} 后按回车键退出（再运行一次即可）。\n",
+            cfg.display()
+        ));
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return 1;
+    }
+    logging::console_print(&format!(
+        "程序已暂停（不退出），等待配置修正后自动重启：{msg}\n"
+    ));
+    let mut waited = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        waited += 15;
+        if startup_probe_ok(cfg) {
+            logging::console_print(&format!(
+                "配置已修正（等待 {waited} 秒），退出以便看门狗 / systemd 拉起\n"
+            ));
+            return 0;
+        }
+        // 每 5 分钟提示一次，避免"暂停"本身又把日志刷满
+        if waited % 300 == 0 {
+            logging::console_print(&format!(
+                "配置仍有错误，已暂停 {waited} 秒（修好后自动重启）：{msg}\n"
+            ));
+        }
+    }
+}
+
+/// 校验"配置 + 点表"是否能读通——暂停期间用它判断现场是否已经改好
+///
+/// 远程管理台允许不配 PLC（`控制器参数 = [ ]`），所以先按网关形态校验，
+/// 不行再按"无 PLC"形态校验，两种都算通。
+fn startup_probe_ok(cfg: &std::path::Path) -> bool {
+    if let Ok(c) = s7gw_core::load_config(cfg) {
+        if app::load_tables(&c, None).is_ok() {
+            return true;
+        }
+    }
+    s7gw_core::load_config_no_plc(cfg).is_ok()
 }
 
 /// 主逻辑线程栈大小（32MB）
@@ -2016,7 +2083,9 @@ async fn writer_loop(
         match app::apply_value(&mut client, &point, req.value).await {
             Ok(written) => {
                 // 把 PLC 确认过的值写回快照（Bool 场景这里就是实际写入的位）
-                state.patch_value(point.index, written);
+                state.patch_value(point.index, written.clone());
+                // v0.9.2：写成功就记一笔，MQTT 下一拍单独上送这个点（同拍多点打包成一帧）
+                state.push_write_back(point.index, written.clone());
                 // 只进 logs/write.log，不进 run.log：写入流水单独一个文件才好复盘。
                 // 字段拆开写，现场对着组态/点表一列一列看，别糊成一个 "DB1.6"：
                 //   设备 192.168.2.10 ｜ 区域 DB1 ｜ 偏移 6 ｜ 位 - ｜ 类型 int ｜ 值 4321

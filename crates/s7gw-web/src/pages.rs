@@ -53,7 +53,9 @@ main{max-width:1240px;margin:0 auto;padding:22px}
 /* 通用参数用的网格：行距比 .grid 大一倍，让上下两个字段明显分开 */
 .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px 24px;margin-top:14px}
 label.f{display:block;font-size:12.5px;color:var(--mut);margin-bottom:4px}
-input[type=text],input[type=number],input[type=datetime-local],select{
+/* v0.9.2：密码框也要走这套样式——以前漏了 type=password，
+   「登录账户」卡片里的三个密码框跟上面的"当前账户"长得不一样（边框/内边距都不同） */
+input[type=text],input[type=password],input[type=number],input[type=datetime-local],select{
   width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;
   background:var(--bg);color:var(--fg);font:inherit;font-size:13px;outline:none}
 input:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc2)}
@@ -200,8 +202,19 @@ async function waitBackThenLogin(){
   if(m)m.textContent='等了 90 秒网关还没起来：请确认看门狗/systemd 在运行，或手动启动 s7gw serve。';
 }
 async function jget(url){const r=await fetch(BASE+url,{cache:'no-store'});
+  // v0.9.2：登录保持时间到期（会话在服务端是内存态，过期就 401）→ 直接回登录页，
+  // 不要再把"未登录或登录已过期"当普通接口错误弹 toast，页面还留在原地能点。
+  if(r.status===401){location=BASE+'/login?next='+encodeURIComponent(location.pathname.slice(BASE.length)||'/');throw new Error('登录已过期');}
   const txt=await r.text();
   try{return JSON.parse(txt);}catch(e){throw new Error('接口没有返回 JSON（HTTP '+r.status+'）：'+txt.slice(0,120));}}
+// 会话看守：页面放着不动也要能自己退回登录页（只看 401，不看网络错误，
+// 进程重启那几秒连不上不能把用户踢走——那种情况由 rebootMask 单独处理）
+async function sessionWatch(){
+  try{const r=await fetch(BASE+'/api/me',{cache:'no-store'});
+    if(r.status===401)location=BASE+'/login';}catch(e){}
+}
+setTimeout(sessionWatch,5000);
+setInterval(sessionWatch,60000);
 // 顶栏在线数：四个页面共用，否则只有欢迎页/实时页会变，其它页一直挂着"连接中"
 async function refreshStatus(){
   const el=document.getElementById('status');if(!el)return;
@@ -493,7 +506,7 @@ const CARDS=[
   f:[['地址','服务器地址',''],['端口','服务器端口','默认 1883'],['发布主题','发布主题',''],['订阅主题','订阅主题',''],
      ['ID','客户端 ID','留空或填 default = 自动生成「设备ID-随机6位」。同机多实例必须各不相同，否则会互相踢下线'],
      ['设备ID','设备 ID','按它分层出 <订阅主题>/<设备ID>/cmd、/resp、/state 三条子主题，也是远程台里显示的名字；留空 = 主机名'],
-     ['上报间隔','上报间隔（秒）','只做定周期全量，不做变化上报'],
+     ['上报间隔','上报间隔（秒）','0 = 只变化上报（有点位变化才发，只带变化的点）；>0 = 按该秒数定时发全量'],
      ['MQTT单包上限','单包上限（字节）','点表上千点时一帧可能 30KB+；默认 262144'],
      ['MQTT分片字节','分片字节（0=不分片）','broker 限包时填 8000 之类，超阈值的一帧自动切片'],
      ['是否使用加密','使用 TLS（1=是）','暂只提示，不启动 TLS']]},
@@ -885,6 +898,14 @@ pub fn history(base: &str, console: bool) -> String {
   </div>
 </div>
 <div class="card">
+  <div class="head"><h2>显示列</h2>
+    <button class="ghost" onclick="allCols(true)">全选</button>
+    <button class="ghost" onclick="allCols(false)">只看时间</button></div>
+  <div class="desc">点表里每个点位对应一列，列多时先取消全选再挑要看的几列，页面会快很多；导出的 CSV 也只含勾选的列。
+  <b>勾选状态按「库 + 表」记在浏览器里</b>，下次进来不用重选；<b>趋势图最多同时画 8 条线</b>（超过只画勾选的前 8 列）。</div>
+  <div id="cols" class="sel-list" style="max-height:150px;display:flex;flex-wrap:wrap;gap:2px 14px"></div>
+</div>
+<div class="card">
   <div class="head"><h2>趋势图</h2>
     <select id="ctype" style="width:110px">
       <option value="line">折线图</option><option value="bar">柱状图</option></select>
@@ -895,19 +916,12 @@ pub fn history(base: &str, console: bool) -> String {
       <option value="900">15 分钟</option><option value="3600">1 小时</option><option value="86400">1 天</option>
     </select>
   </div>
-  <div class="desc" id="chartInfo">按下方勾选的数据列画图；数据量大时后端先降采样再画，不会把浏览器卡住</div>
+  <div class="desc" id="chartInfo">按上方勾选的数据列画图；数据量大时后端先降采样再画，不会把浏览器卡住</div>
   <div class="legend" id="legend"></div>
   <div class="chart-wrap" id="chartWrap">
     <div class="mut" id="chartMsg">查询后显示趋势</div>
     <div class="ctip" id="ctip"></div>
   </div>
-</div>
-<div class="card">
-  <div class="head"><h2>显示列</h2>
-    <button class="ghost" onclick="allCols(true)">全选</button>
-    <button class="ghost" onclick="allCols(false)">只看时间</button></div>
-  <div class="desc">点表里每个点位对应一列，列多时先取消全选再挑要看的几列，页面会快很多</div>
-  <div id="cols" class="sel-list" style="max-height:150px;display:flex;flex-wrap:wrap;gap:2px 14px"></div>
 </div>
 <div class="card">
   <div class="tbl-wrap"><table>
@@ -957,8 +971,68 @@ async function loadTables(){
   const t=document.getElementById('table');
   const d=await jget('/api/tables?db='+encodeURIComponent(db));
   t.innerHTML=(d.tables||[]).map(x=>`<option>${esc(x)}</option>`).join('')||'<option value="">（没有表）</option>';
-  t.onchange=()=>{cols=[];renderCols();};
-  cols=[];document.getElementById('cols').innerHTML='<span class="mut">查询一次后出现列</span>';
+  t.onchange=prepareTable;   // 切表只准备"显示列"，数据等点查询（v0.9.2）
+  await prepareTable();
+}
+// 换库/换表：清空数据区，只把"显示列"准备好（默认勾 id/日期/时间）
+//
+// 现场要求：点表时不要立刻刷数据（大数据表一查就是几秒），先让人看到能勾什么，
+// 点「查询」才查。勾选状态按"库.表"记在浏览器本地，下次进来不用重挑。
+async function prepareTable(){
+  const db=document.getElementById('db').value,t=document.getElementById('table').value;
+  cache=null;cols=[];shown=[];
+  document.getElementById('thead').innerHTML='';
+  document.getElementById('tbody').innerHTML='<tr><td class="mut">点「查询」显示数据</td></tr>';
+  document.getElementById('sum').textContent='每页 '+PAGE+' 行';
+  document.getElementById('pg').value=1;document.getElementById('pgTotal').textContent='/ 1 页';
+  document.getElementById('prev').disabled=true;document.getElementById('next').disabled=true;
+  chartClear('点「查询」后显示趋势');
+  if(!db||!t){document.getElementById('cols').innerHTML='<span class="mut">先选数据库和数据表</span>';return;}
+  loadTime(db,t);   // 恢复这张表上次用的时间范围
+  spin(true);
+  try{
+    // 只要列名：limit=1 + count=0，后端不会为这一次扫全表
+    const d=await jget('/api/history?'+qs({limit:1,offset:0,count:0}));
+    if(d.error){document.getElementById('cols').innerHTML='<span class="mut">'+esc(d.error)+'</span>';spin(false);return;}
+    cols=d.columns||[];
+    shown=loadCols(db,t,cols);
+    renderCols();
+  }catch(e){document.getElementById('cols').innerHTML='<span class="mut">读列失败：'+esc(e)+'</span>';}
+  spin(false);
+}
+// —— 勾选列 / 时间范围 的记忆（localStorage，按 库.表 分开存）——
+function colKey(db,t){return 's7gw.cols.'+db+'.'+t;}
+function timeKey(db,t){return 's7gw.time.'+db+'.'+t;}
+function saveTime(){
+  const db=document.getElementById('db').value,t=document.getElementById('table').value;
+  if(!db||!t)return;
+  try{localStorage.setItem(timeKey(db,t),JSON.stringify({
+    f:document.getElementById('from').value,to:document.getElementById('to').value}));}catch(e){}
+}
+function loadTime(db,t){
+  let v=null;
+  try{v=JSON.parse(localStorage.getItem(timeKey(db,t))||'null');}catch(e){}
+  // 没记忆就清空：切表时沿用上一张表的时间最容易查错区间
+  document.getElementById('from').value=(v&&v.f)||'';
+  document.getElementById('to').value=(v&&v.to)||'';
+}
+document.getElementById('from').onchange=saveTime;
+document.getElementById('to').onchange=saveTime;
+function saveCols(){
+  const db=document.getElementById('db').value,t=document.getElementById('table').value;
+  if(!db||!t||!cols.length)return;
+  try{localStorage.setItem(colKey(db,t),JSON.stringify(shown));}catch(e){}
+}
+function loadCols(db,t,all){
+  let saved=null;
+  try{saved=JSON.parse(localStorage.getItem(colKey(db,t))||'null');}catch(e){}
+  if(Array.isArray(saved)){
+    const keep=saved.filter(c=>all.includes(c));   // 表结构变了（删了点位）就自动丢掉
+    if(keep.length)return keep;
+  }
+  // 没记忆过：默认只勾 id/日期/时间（数据列动辄几十个，全勾会卡）
+  const def=all.filter(c=>TSCOLS.includes(c));
+  return def.length?def:all.slice(0,2);
 }
 function renderCols(){
   document.getElementById('cols').innerHTML=cols.map((c,i)=>
@@ -969,13 +1043,25 @@ function renderCols(){
       const name=cols[+cb.dataset.c];
       if(cb.checked){if(!shown.includes(name))shown.push(name);}
       else shown=shown.filter(x=>x!==name);
-      draw();
-      // 勾选的列变了，图也要跟着变（图表只用数值列，最多 8 条，再多就成毛线团了）
-      loadChart();
+      saveCols();
+      draw();   // 表格是本地缓存重绘，不查库
+      // v0.9.2：勾字段不再自动重画图（一次就是一次后端聚合查询），
+      // 只提示"点了查询才刷新"，把节奏交给人
+      if(chartData)chartHint('显示列已改变，点「查询」刷新趋势图');
     };
   });
 }
-function allCols(on){shown=on?[...cols]:cols.slice(0,2);renderCols();draw();loadChart();}
+// 全选 / 只看时间
+// v0.9.1：以前"只看时间"取的是 cols.slice(0,2)，实际只有 id + record_date，
+// 少了 record_time（页面上看着时间是空的），这里改成按时间列名挑，顺序仍按表结构。
+function allCols(on){
+  shown = on ? [...cols] : cols.filter(c=>TSCOLS.includes(c));
+  saveCols();
+  renderCols();
+  draw();
+  if(chartData)chartHint('显示列已改变，点「查询」刷新趋势图');
+}
+function chartHint(t){const i=document.getElementById('chartInfo');if(i)i.textContent=t;}
 
 function qs(extra){
   const db=document.getElementById('db').value, t=document.getElementById('table').value;
@@ -988,14 +1074,24 @@ function pages(){return Math.max(1,Math.ceil(total/PAGE));}
 async function query(p){
   if(p<0)p=0;
   const db=document.getElementById('db').value,t=document.getElementById('table').value;
+  const f=document.getElementById('from').value,to=document.getElementById('to').value;
   if(!db||!t){toast('先选数据库和数据表',true);return;}
+  // v0.9.2：不给时间范围就等于扫整库（月度归档几百万行），必须让现场先选时间
+  if(!f||!to){toast('请先选择起始时间和结束时间再查询',true);return;}
+  if(f>to){toast('起始时间不能晚于结束时间',true);return;}
+  saveTime();   // 记下这张表用的时间区间，下次切回来自动填上
   PAGE=parseInt(document.getElementById('ps').value,10)||100;
   spin(true);
   try{
     const d=await jget('/api/history?'+qs({limit:PAGE,offset:p*PAGE,count:1}));
     if(d.error){toast(d.error,true);document.getElementById('tbody').innerHTML='';spin(false);return;}
     page=p;total=d.total||0;
-    if(!cols.length){cols=d.columns||[];shown=cols.slice(0,6);renderCols();}
+    // 列名已经由 prepareTable 取过；这里兜底（比如直接点查询没切过表）
+    if(!cols.length){
+      cols=d.columns||[];
+      shown=loadCols(db,t,cols);
+      renderCols();
+    }
     cache=d;
     document.getElementById('sum').textContent='共 '+total+' 条，每页 '+PAGE+' 行';
     document.getElementById('pg').value=page+1;
@@ -1030,30 +1126,57 @@ function draw(){
 }
 
 // ---------------- 趋势图 ----------------
+// 图表最多同时画几条线：颜色只有 8 个，再多线就糊成一团（后端也只按这 8 列聚合）
+const CHART_MAX=8;
 function chartFields(){
-  return shown.filter(c=>!TSCOLS.includes(c)).slice(0,8);
+  return shown.filter(c=>!TSCOLS.includes(c)).slice(0,CHART_MAX);
 }
+function dataCols(){return shown.filter(c=>!TSCOLS.includes(c));}
+// 清掉旧图并给出说明
+//
+// 为什么单独写一个：drawChart() 会把 #chartMsg 元素移除（用 SVG 顶掉它），
+// 所以"没有可画的列"时如果只改文案、不删 SVG，旧的图会一直留在页面上——
+// 现场表现就是"点只看时间，图表还是全选那一堆线"。
+function chartClear(text){
+  const wrap=document.getElementById('chartWrap');
+  wrap.querySelector('svg')?.remove();
+  document.getElementById('legend').innerHTML='';
+  chartData=null;
+  let m=document.getElementById('chartMsg');
+  if(!m){
+    wrap.insertAdjacentHTML('afterbegin','<div class="mut" id="chartMsg"></div>');
+    m=document.getElementById('chartMsg');
+  }
+  m.textContent=text;
+}
+// 图表请求序号：只认最后一次发出的请求，早点发出的过期响应直接丢弃
+//
+// v0.9.2 修的"偶现没按选中的时间段展示"：连续点查询/改颗粒度/换库表时会有多个
+// /api/chart 同时在飞，谁后返回谁覆盖 chartData。旧时间段那一份晚到，就把新图盖掉了。
+let chartSeq=0;
 async function loadChart(){
+  const my=++chartSeq;
   const db=document.getElementById('db').value,t=document.getElementById('table').value;
-  const msg=document.getElementById('chartMsg');
   const fields=chartFields();
-  if(!db||!t||!fields.length){
-    chartData=null;
-    document.getElementById('legend').innerHTML='';
-    if(msg) msg.textContent='勾选至少一个数据列后显示趋势';
+  if(!db||!t){chartClear('先选数据库和数据表');return;}
+  // 与查询同一条规矩：没有时间范围的聚合等于扫整库，不画
+  if(!document.getElementById('from').value||!document.getElementById('to').value){
+    chartClear('先选择起始时间和结束时间再画趋势');
     return;
   }
+  if(!fields.length){chartClear('勾选至少一个数据列后显示趋势');return;}
   // 大数据量时后端要算几秒，这里必须有"处理中"的明确反馈，否则像卡死了
-  if(msg) msg.textContent='处理中…（数据量大时稍等）';
+  chartClear('处理中…（数据量大时稍等）');
   spin(true);
   try{
     const d=await jget('/api/chart?'+qs({fields:fields.join(','),
       bucket:document.getElementById('bucket').value,points:240}));
-    if(d.error){if(msg)msg.textContent='画图失败：'+d.error;spin(false);return;}
+    if(my!==chartSeq)return;                 // 有更新的请求在跑，这份丢掉
+    if(d.error){chartClear('画图失败：'+d.error);spin(false);return;}
     chartData=d;
     drawChart();
-  }catch(e){if(msg)msg.textContent='画图失败：'+e;}
-  spin(false);
+  }catch(e){if(my===chartSeq)chartClear('画图失败：'+e);}
+  if(my===chartSeq)spin(false);
 }
 
 // 这一列是整数还是浮点：后端按点表 dtype 给（kinds 与 fields 同序）
@@ -1080,8 +1203,7 @@ function drawChart(){
   const D=chartData;
   document.getElementById('legend').innerHTML='';
   if(!D||!D.times||!D.times.length){
-    wrap.querySelector('svg')?.remove();
-    const m=document.getElementById('chartMsg');if(m)m.textContent='这段时间没有数据';
+    chartClear('这段时间没有数据');
     return;
   }
   const n=D.times.length, F=D.fields.length;
@@ -1161,8 +1283,12 @@ function drawChart(){
   const b=D.bucket_secs>=86400?(D.bucket_secs/86400)+' 天'
     :(D.bucket_secs>=3600?(D.bucket_secs/3600)+' 小时'
     :(D.bucket_secs>=60?(D.bucket_secs/60)+' 分钟':D.bucket_secs+' 秒'));
+  // v0.9.2：勾选的数据列超过 8 条时只画前 8 条，必须明说画了几条、一共勾了几条，
+  // 否则现场会以为"后面那几列没数据"
+  const nData=dataCols().length;
   info.textContent=`颗粒度 ${b} · ${D.times.length} 个点`
-    +(D.total?`（区间内 ${D.total} 条原始记录，已聚合）`:'');
+    +(D.total?`（区间内 ${D.total} 条原始记录，已聚合）`:'')
+    +(nData>CHART_MAX?` · 趋势图最多 ${CHART_MAX} 条线，当前只画了前 ${CHART_MAX} 条（已勾选 ${nData} 列）`:'');
 
   const svg=wrap.querySelector('svg');
   const hit=svg.querySelector('#hit'), hx=svg.querySelector('#hx');
@@ -1185,7 +1311,17 @@ function drawChart(){
     ctip.style.display='none';hx.style.display='none';
   });
 }
-function exportCsv(){location.href=BASE+'/api/export.csv?'+qs({limit:100000});}
+// v0.9.1：只导出当前勾选的列（以前不管勾了什么，导出的都是整张表）
+// v0.9.2：和查询一样必须先选时间范围（导出上限 10 万行，不给范围等于把整库拖下来）
+function exportCsv(){
+  const db=document.getElementById('db').value,t=document.getElementById('table').value;
+  const f=document.getElementById('from').value,to=document.getElementById('to').value;
+  if(!db||!t){toast('先选数据库和数据表',true);return;}
+  if(!f||!to){toast('请先选择起始时间和结束时间再导出',true);return;}
+  if(f>to){toast('起始时间不能晚于结束时间',true);return;}
+  if(!shown.length){toast('先在「显示列」里勾选要导出的列',true);return;}
+  location.href=BASE+'/api/export.csv?'+qs({limit:100000,fields:shown.join(',')});
+}
 boot();
 </script>
 "##;

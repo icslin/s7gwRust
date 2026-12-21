@@ -4,7 +4,7 @@
 
 English | [简体中文](README.md)
 
-[![version](https://img.shields.io/badge/version-0.9.0-blue.svg)](#version-history)
+[![version](https://img.shields.io/badge/version-0.9.2-blue.svg)](#version-history)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#build)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
@@ -41,7 +41,7 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
 | **Point-table driven** | CSV (GBK or UTF-8, auto-detected); bool / byte / int / word / dint / dword / real; read ranges merged per area with an optional per-block byte cap |
 | **Modbus TCP slave** | Hand-written MBAP/PDU, no third-party Modbus crate; FC 01/02/03/04/05/06/0F/10; one unit ID per PLC on a single port 502 |
 | **IEC 60870-5-104 slave** | Hand-written APDU/ASDU; general interrogation, spontaneous change reporting, command / setpoint downlink; bool→M_SP_NA_1, int→M_ME_NB_1, real→M_ME_NC_1 |
-| **MQTT** | Periodic full publish plus immediate change publish; `SetProperty` downlink; automatic payload fragmentation for large point tables; exponential reconnect backoff; per-device topics and a remote-admin channel |
+| **MQTT** | Full publish on an interval (`> 0`) or change-only publish (`上报间隔 = 0`); heartbeat every 30 s in both modes; **successful writes are echoed immediately** (all points of one batch packed into a single frame); `SetProperty` downlink; automatic payload fragmentation for large point tables; exponential reconnect backoff; per-device topics and a remote-admin channel |
 | **HTTP / WebAPI** | `/get` `/set` `/post` `/points` `/health` `/ws`; accepts JSON, form data, query strings, GBK bodies; real-time WebSocket push |
 | **Web UI** | Login (PBKDF2 hashes, configurable session lifetime); welcome / config / realtime / history pages in vanilla JS, no external assets |
 | **Live configuration** | Saving the config is classified into *hot* (apply now), *service* (restart only that service) or *restart* (restart the process), so changing one port never interrupts acquisition |
@@ -173,6 +173,8 @@ logged and the next poll cycle refreshes the real value.
 | v0.8.8 | Disabling archiving really closes the database (including the "save after disable" path) |
 | v0.8.9 | systemd system service runs as a normal user (data no longer owned by root); S7 read-block cap |
 | **v0.9.0** | **Archive flush aligned with the original: 1-minute minimum with in-memory buffer; flush before exit / disable / PLC drop** |
+| v0.9.2 | MQTT write echo (points just written are published immediately, batched); history page: mandatory time range, ascending list and export, per-table memory of columns and time range, 8-line chart cap with notice, table switch only prepares columns, ticking a column no longer re-queries; session expiry returns to the login page; password inputs match other fields |
+| v0.9.1 | `上报间隔 = 0` means change-only publish; history page fixes (time-only columns, chart refresh, export respects selection) and column panel moved above the chart; config errors pause instead of flashing away; exe icon embedded and a one-command Windows packer |
 
 ### Evolution by feature
 
@@ -209,6 +211,18 @@ $env:CARGO_PROFILE_RELEASE_LTO="false"   # in case of "bitcode ... os error 32"
 cargo build --release
 # output: target\release\s7gw.exe (single file, no snap7.dll)
 ```
+
+The exe embeds `icons\s7gwLogo.ico` as its program icon (`crates/s7gw-cli/build.rs` calls mingw
+`windres`; Windows targets only, and a missing `windres` is a warning, not an error).
+
+Build a Windows release folder + zip (`dist\s7gw-win64\`, `dist\s7gw-win64.zip`):
+
+```powershell
+.\pack-windows.ps1              # build + pack
+.\pack-windows.ps1 -SkipBuild   # pack only
+```
+
+> `config.ini` holds real site credentials and is never packed; copy `config.sample.ini` instead.
 
 ### Linux (native)
 
@@ -324,7 +338,7 @@ Open `http://<ip>:5008/` (`管理服务端口`; it merges with the WebAPI port i
 | Welcome | Liveness, online PLCs, service status, endpoint list |
 | Config | Protocol cards, general parameters, PLC list; saving decides hot / service / process restart |
 | Realtime | WebSocket push (~2 Hz), selectable points, resizable columns |
-| History | Paged queries, column selection, line/bar charts typed by real data type, CSV export |
+| History | Time range is mandatory (a hint is shown otherwise); paged list in ascending time order; column selection and time range remembered per database/table; line/bar charts typed by real data type, at most 8 lines (with a notice); CSV export limited to the selected columns |
 
 Default account `admin`; change the password in the config page (stored as PBKDF2 hash).
 
@@ -395,6 +409,7 @@ gateway side must enable `远程管理使能` and set `远程密码`.
 | Web | `管理服务使能` / `管理服务地址` / `管理服务端口` | Human-facing UI |
 | Web | `Web密码` / `Web会话有效期` | Login (PBKDF2 hash) |
 | Archive | `归档使能` / `归档周期` | Minimum flush interval is 60 s |
+| MQTT | `上报间隔` | `0` = change-only publish (only changed points are sent); `> 0` = full publish every N seconds |
 | Runtime | `重连间隔` / `写入日志使能` | Reconnect delay; write log on/off |
 
 Key names match the original Python project, so existing site configs work unchanged; unknown keys

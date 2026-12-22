@@ -157,7 +157,30 @@ pub struct Archiver {
     pending: Mutex<Vec<PendingRow>>,
     /// 上一次真正落库的 Unix 秒（用于判断"攒够 60 秒没有"）
     last_flush_secs: std::sync::atomic::AtomicU64,
+    /// 写库错误的去重状态（v0.10.3）
+    ///
+    /// 现场踩过：库文件变只读后，每轮归档 2001 行 → 每行一条 WARN → 每秒几十条，
+    /// `run.log` 20MB × 5 几分钟就被刷满，真正的原因反而被淹掉。
+    /// 规则：同一句话只打印一次，之后每 [`ERR_REPEAT_SECS`] 秒汇总一次；
+    /// 写成功后打一条"已恢复"，并把去重状态清掉，下次出问题能立刻看到。
+    err: Mutex<ErrState>,
+    /// 因为一直写不进库而丢弃的行数（汇总进上一条错误，避免每丢一行刷一条）
+    dropped: std::sync::atomic::AtomicU64,
 }
+
+/// 写库失败的去重状态
+#[derive(Default)]
+struct ErrState {
+    /// 上一次打印过的错误原文（空 = 当前没有错误）
+    last: String,
+    /// 同一句话被压掉的次数
+    repeats: u32,
+    /// 上一次打印的 Unix 秒
+    last_secs: u64,
+}
+
+/// 同一句错误之间至少间隔多久才再打一条（秒）
+const ERR_REPEAT_SECS: u64 = 300;
 
 /// 排序：历史页要"时间早的排在最前"，导出 CSV 也一样（v0.9.2）
 ///
@@ -208,7 +231,64 @@ impl Archiver {
             // 以"启动这一刻"为节拍起点：周期 1 秒时，第一笔落库发生在 60 秒后，
             // 而不是启动瞬间先写一条、之后才按分钟走
             last_flush_secs: std::sync::atomic::AtomicU64::new(now_secs()),
+            // v0.10.3：写库错误去重
+            err: Mutex::new(ErrState::default()),
+            dropped: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// 报告一条写库错误（带去重），并给出"该改什么"的提示
+    ///
+    /// - 与上一条完全相同且不到 [`ERR_REPEAT_SECS`] 秒：只累加计数，不打印；
+    /// - 到点了：打印一条，带上"这段时间被压掉了多少次 + 丢弃了多少行"；
+    /// - 错误换了内容：立刻打印（换了原因通常是换了问题，必须看见）。
+    fn report_err(&self, db: &str, e: &str) {
+        let now = now_secs();
+        let mut st = match self.err.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let same = st.last == e;
+        if same && now.saturating_sub(st.last_secs) < ERR_REPEAT_SECS {
+            st.repeats += 1;
+            return;
+        }
+        let suppressed = if same { st.repeats } else { 0 };
+        let dropped = self
+            .dropped
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        st.last = e.to_string();
+        st.repeats = 0;
+        st.last_secs = now;
+        drop(st);
+
+        let tail = {
+            let mut t = String::new();
+            if suppressed > 0 {
+                t.push_str(&format!("（同类错误已连续 {} 次被合并）", suppressed + 1));
+            }
+            if dropped > 0 {
+                t.push_str(&format!("（此间因缓存满已丢弃 {dropped} 行最老数据）"));
+            }
+            t
+        };
+        warn!("[{db}] 归档写库失败: {e}{tail}{}", self.err_hint(e));
+    }
+
+    /// 针对"库打不开/只读"这类错误给出可直接执行的排查提示（只在打印错误时调用）
+    fn err_hint(&self, e: &str) -> &'static str {
+        let low = e.to_ascii_lowercase();
+        if low.contains("readonly") || low.contains("read-only") {
+            // 最常见：systemd 曾以 root 跑过，db 与 -wal/-shm 归 root，改成普通用户后写不进去
+            "　→ 库文件不可写：确认 sqlite_data 目录及 *.db / *.db-wal / *.db-shm 的属主是当前运行用户\
+             （例：sudo chown -R $USER:$USER sqlite_data），并确认磁盘未满、未被只读挂载"
+        } else if low.contains("disk") && (low.contains("full") || low.contains("no space")) {
+            "　→ 磁盘已满：清理 sqlite_data/归档 下的旧库或扩容"
+        } else if low.contains("locked") || low.contains("busy") {
+            "　→ 库被占用：检查是否有另一个进程/工具（DB Browser 等）正开着同一个 .db"
+        } else {
+            ""
+        }
     }
 
     /// 热开关：`false` 时 `record()` 直接返回 0（查询不受影响，历史数据照样能看）
@@ -347,7 +427,8 @@ impl Archiver {
         }
         let written = self.flush()?;
         if pending_n >= MAX_PENDING {
-            warn!("归档缓存达到 {MAX_PENDING} 行，已提前落库");
+            // 到量提前落库是设计行为，不是告警（v0.10.3 从 WARN 降为 DEBUG）
+            debug!("归档缓存达到 {MAX_PENDING} 行，已提前落库");
         }
         Ok(written)
     }
@@ -376,14 +457,19 @@ impl Archiver {
                 warn!("归档已关闭，丢弃 {} 行落库失败的数据", failed.len());
                 return Ok(written);
             }
-            warn!("归档 {}/{} 行写库失败，已放回缓存等待重试", failed.len(), n);
+            // 行级错误已由 write_rows → report_err 报过，这里只记调试信息
+            debug!("归档 {}/{} 行写库失败，已放回缓存等待重试", failed.len(), n);
             // 放回缓存最前面：保持时间顺序，且失败的行优先重试
             let mut p = self.lock_pending();
             let mut back = failed;
             back.extend(std::mem::take(&mut *p));
             if back.len() > MAX_PENDING {
                 let drop_n = back.len() - MAX_PENDING;
-                warn!("归档缓存超过 {MAX_PENDING} 行，丢弃最老的 {drop_n} 行");
+                // v0.10.3：丢数据是严重事件，但不该每丢一行刷一条。
+                // 这里只累加，等下次打印错误时一并写进那条 WARN（见 report_err）
+                self.dropped
+                    .fetch_add(drop_n as u64, std::sync::atomic::Ordering::Relaxed);
+                debug!("归档缓存超过 {MAX_PENDING} 行，丢弃最老的 {drop_n} 行");
                 back.drain(..drop_n);
             }
             *p = back;
@@ -413,13 +499,15 @@ impl Archiver {
         let n = rows.len();
         let (written, failed) = self.write_rows(rows);
         if !failed.is_empty() {
-            warn!("[{db}] 归档 {}/{} 行写库失败，已放回缓存等待重试", failed.len(), n);
+            debug!("[{db}] 归档 {}/{} 行写库失败，已放回缓存等待重试", failed.len(), n);
             let mut p = self.lock_pending();
             let mut back = failed;
             back.extend(std::mem::take(&mut *p));
             if back.len() > MAX_PENDING {
                 let drop_n = back.len() - MAX_PENDING;
-                warn!("归档缓存超过 {MAX_PENDING} 行，丢弃最老的 {drop_n} 行");
+                self.dropped
+                    .fetch_add(drop_n as u64, std::sync::atomic::Ordering::Relaxed);
+                debug!("归档缓存超过 {MAX_PENDING} 行，丢弃最老的 {drop_n} 行");
                 back.drain(..drop_n);
             }
             *p = back;
@@ -444,7 +532,9 @@ impl Archiver {
                 match self.write_one(&mut guard, &row) {
                     Ok(n) => written += n,
                     Err(e) => {
-                        warn!("[{}] 归档写库失败: {e}", row.db);
+                        // v0.10.3：这里原来每行一条 WARN，2000 行就是 2000 条。
+                        // 改成统一走 report_err（同一句话只打一次，其余计数合并）
+                        self.report_err(&row.db, &e);
                         failed.push(row);
                     }
                 }
@@ -453,6 +543,24 @@ impl Archiver {
         // 跨月检查放在写完之后：先保证数据落地，再动文件（在 conns 锁之外调，避免自锁）
         if written > 0 {
             self.archive_by_month();
+            // 从"一直失败"恢复过来时说一句：否则现场只看到一串旧错误，以为还在坏
+            let recovered = {
+                let mut st = match self.err.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if st.last.is_empty() {
+                    None
+                } else {
+                    let n = st.repeats;
+                    st.last.clear();
+                    st.repeats = 0;
+                    Some(n)
+                }
+            };
+            if let Some(n) = recovered {
+                info!("归档写库已恢复正常（此前同类错误被合并 {n} 次）");
+            }
         }
         (written, failed)
     }
@@ -537,6 +645,59 @@ impl Archiver {
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
+    }
+
+    /// 回收"当前没有写连接"的历史库（v0.10.4）
+    ///
+    /// ## 为什么需要它
+    ///
+    /// Web 历史页的查询走 [`Self::open_existing`]：每次新开一个**只读**连接，查完就 drop。
+    /// 连接确实关掉了，但 SQLite 在 WAL 模式下**只读连接不是"清理者"**——
+    /// 它既不 checkpoint，也不会在关闭时删 `-wal` / `-shm`。于是现场看到：
+    /// 只在页面上查过一次的库（从没被采集写入过），`sqlite_data/` 下也多出一对缓存文件，
+    /// 看着像"没连设备也建了数据库连接"。
+    ///
+    /// 这里在"离开历史页 / 退出登录"时统一收尾：对每个当前没有写连接的库，
+    /// 用一个普通连接做 `wal_checkpoint(TRUNCATE)`，关闭后 SQLite 会把 `-wal` / `-shm` 删干净。
+    /// 有写连接的库（正在归档的 PLC）一律跳过，绝不打断采集。
+    ///
+    /// 返回处理了几个库（0 表示没有空闲库需要收尾）。
+    pub fn close_idle(&self) -> usize {
+        // 先取一份"正在写"的库名，之后就不再持有 conns 锁（checkpoint 可能慢）
+        let busy: std::collections::HashSet<String> = {
+            let g = self.lock();
+            g.keys().cloned().collect()
+        };
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for e in rd.flatten() {
+            let p = e.path();
+            // 只处理根目录的当月库；`归档/YYYYMM/` 里的历史月不动（读写都可能踩到它）
+            if p.extension().and_then(|s| s.to_str()) != Some("db") {
+                continue;
+            }
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() || busy.contains(&name) {
+                continue;
+            }
+            let Ok(conn) = Connection::open(&p) else {
+                continue;
+            };
+            // TRUNCATE：把 -wal 截成 0 字节；连接关闭时 SQLite 才会真正删掉它和 -shm
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+            drop(conn);
+            n += 1;
+        }
+        if n > 0 {
+            info!("历史查询：已回收 {n} 个空闲库连接（WAL 已合并回主库）");
+        }
+        n
     }
 
     /// 查询历史数据：返回 (列名, 行)
@@ -1218,5 +1379,54 @@ mod tests {
         assert_eq!(norm_time("2026-12-19 11:44:36", true), "2026-12-19 11:44:36");
         // 前端 datetime-local 传的是 T 分隔，这里顺手兼容
         assert_eq!(norm_time("2026-12-19T11:44", true), "2026-12-19 11:44:59");
+    }
+
+    #[test]
+    fn report_err_mutes_repeated_sentence() {
+        // v0.10.3：同一句话只报一次（现场 2000 行/轮 → 2000 条 WARN 把日志刷满）
+        let dir = std::env::temp_dir().join("s7gw_store_err_mute");
+        let _ = std::fs::remove_dir_all(&dir);
+        let arch = Archiver::new(&dir).unwrap();
+
+        arch.report_err("PLC1", "写入失败（t）: attempt to write a readonly database");
+        let first = {
+            let st = arch.err.lock().unwrap();
+            (st.last.clone(), st.last_secs, st.repeats)
+        };
+        // 再报 100 次同一句：时间戳不动（不再打印），只累加被压掉的次数
+        for _ in 0..100 {
+            arch.report_err("PLC1", "写入失败（t）: attempt to write a readonly database");
+        }
+        let again = {
+            let st = arch.err.lock().unwrap();
+            (st.last.clone(), st.last_secs, st.repeats)
+        };
+        assert_eq!(again.0, first.0);
+        assert_eq!(again.1, first.1, "同一句话不该再打印（时间戳不变）");
+        assert_eq!(again.2, 100, "被压掉的次数要能累计出来");
+
+        // 错误内容变了（换了原因）必须立刻打印
+        arch.report_err("PLC1", "写入失败（t）: database is locked");
+        let changed = {
+            let st = arch.err.lock().unwrap();
+            (st.last.clone(), st.repeats)
+        };
+        assert!(changed.0.contains("locked"));
+        assert_eq!(changed.1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn err_hint_explains_readonly_database() {
+        // 只读库是现场最常踩的坑：提示必须给出可执行的处理办法
+        let dir = std::env::temp_dir().join("s7gw_store_err_hint");
+        let _ = std::fs::remove_dir_all(&dir);
+        let arch = Archiver::new(&dir).unwrap();
+        let h = arch.err_hint("写入失败（t）: attempt to write a readonly database");
+        assert!(h.contains("chown"), "只读库提示要告诉现场怎么改属主：{h}");
+        let h = arch.err_hint("写入失败（t）: disk I/O error: No space left on device");
+        assert!(h.contains("磁盘"), "磁盘满要有单独提示：{h}");
+        assert_eq!(arch.err_hint("写入失败（t）: 别的错误"), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

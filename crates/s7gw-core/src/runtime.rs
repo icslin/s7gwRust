@@ -386,6 +386,7 @@ mod tests {
                     access: Access::ReadWrite,
                     ioa: None,
                     archive_table: None,
+                    cip: None,
                 },
                 PointDef {
                     index: 1,
@@ -399,6 +400,7 @@ mod tests {
                     access: Access::ReadWrite,
                     ioa: None,
                     archive_table: None,
+                    cip: None,
                 },
             ],
             blocks: Vec::new(),

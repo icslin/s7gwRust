@@ -22,7 +22,85 @@ use tracing::warn;
 
 use crate::error::{CoreError, Result};
 
-/// 单台 PLC 的连接参数（对应原版元组 6 个字段）
+/// 南向协议（v0.10.0 起可多协议混跑；v0.11.0 加三菱 MC）
+///
+/// 同一台网关里可以混跑：一边连西门子 S7，一边连 EtherNet/IP 设备，一边连三菱 MC。
+/// CIP 再分两种，区别只在"标签从哪来"：
+///
+/// | 取值 | 含义 | 地址来源 |
+/// |------|------|----------|
+/// | `s7`（默认） | 西门子 S7 | 点表 + 地址（区域/偏移/位） |
+/// | `cip` / `cip-plc` | CIP **PLC** 设备（Logix 系列） | 点表 + 标签名；可 `browse` 自动列出 PLC 内部标签 |
+/// | `cip-np` / `cip-dev` | CIP **非 PLC** 设备（变频器、远程 IO、扫码枪等） | **只能用预置标签**（点表里写好，或引用全局预置标签表） |
+/// | `mc` | 三菱 MC 协议（MELSEC，3E 帧） | 点表 + 软元件（D/M/X/Y/W/R…）+ 软元件编号 |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// 西门子 S7（ISO-on-TCP）
+    S7,
+    /// EtherNet/IP PLC（可浏览内部标签）
+    CipPlc,
+    /// EtherNet/IP 非 PLC 设备（无标签表，必须预置）
+    CipDevice,
+    /// 三菱 MC 协议（MELSEC Communication，3E 帧二进制）
+    Mc,
+}
+
+impl Default for Protocol {
+    fn default() -> Self {
+        Protocol::S7
+    }
+}
+
+impl Protocol {
+    /// 解析配置里的协议字符串（大小写、空格不敏感）
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        Some(match s.as_str() {
+            "" | "s7" | "siemens" | "iso-tcp" => Protocol::S7,
+            "cip" | "cip-plc" | "plc" | "enip" | "ethernet-ip" | "ethernet/ip" => Protocol::CipPlc,
+            "cip-np" | "cip-dev" | "dev" | "device" | "cip-device" => Protocol::CipDevice,
+            // 三菱：mc 是正式写法，其余是现场口头叫法
+            "mc" | "mc-3e" | "melsec" | "mitsubishi" | "qna-3e" | "slmp" => Protocol::Mc,
+            _ => return None,
+        })
+    }
+
+    /// 是否走 CIP
+    pub fn is_cip(&self) -> bool {
+        matches!(self, Protocol::CipPlc | Protocol::CipDevice)
+    }
+
+    /// 是否是"CIP PLC 设备"（可浏览标签）
+    pub fn is_cip_plc(&self) -> bool {
+        matches!(self, Protocol::CipPlc)
+    }
+
+    /// 是否走三菱 MC
+    pub fn is_mc(&self) -> bool {
+        matches!(self, Protocol::Mc)
+    }
+
+    /// 日志用的短名（写入日志里的「协议」字段）
+    pub fn short(&self) -> &'static str {
+        match self {
+            Protocol::S7 => "s7",
+            Protocol::CipPlc | Protocol::CipDevice => "cip",
+            Protocol::Mc => "mc",
+        }
+    }
+
+    /// 配置页/启动摘要用的中文说明
+    pub fn label(&self) -> &'static str {
+        match self {
+            Protocol::S7 => "S7（西门子）",
+            Protocol::CipPlc => "CIP（PLC 设备，可浏览标签）",
+            Protocol::CipDevice => "CIP（非 PLC 设备，预置标签）",
+            Protocol::Mc => "MC（三菱 MELSEC 3E）",
+        }
+    }
+}
+
+/// 单台 PLC 的连接参数（对应原版元组 6 个字段，第 7 个字段可选 = 协议）
 #[derive(Debug, Clone)]
 pub struct PlcConfig {
     /// PLC IP
@@ -33,10 +111,12 @@ pub struct PlcConfig {
     pub name: String,
     /// 点位表 CSV 路径（相对路径按 config.ini 所在目录解析）
     pub csv: PathBuf,
-    /// 机架号
+    /// 机架号（S7）／**背板端口号**（CIP，ControlLogix 一般是 1）
     pub rack: u8,
-    /// 卡槽号（200SMART / 1200 / 1500 填 0,0 即可，与原版一致）
+    /// 卡槽号（S7）／**CPU 所在槽号**（CIP）
     pub slot: u8,
+    /// 南向协议（v0.10.0）
+    pub protocol: Protocol,
 }
 
 /// 应用配置
@@ -229,6 +309,15 @@ fn row_from_fields(fields: &[Literal], enabled: bool) -> Option<crate::config_wr
         csv: s(3),
         rack: n(4),
         slot: n(5),
+        // 第 7 个字段是协议（v0.10.0）：留空表示 s7，写回时不会多出这一列
+        protocol: {
+            let p = s(6);
+            if p.is_empty() || p.eq_ignore_ascii_case("s7") {
+                String::new()
+            } else {
+                p
+            }
+        },
         enabled,
     })
 }
@@ -362,8 +451,21 @@ fn load_with(path: &Path, allow_empty_plcs: bool) -> Result<AppConfig> {
             Some(f) => f.as_u8("卡槽号", no)?,
             None => 0,
         };
-        if fields.len() > 6 {
-            warn!("控制器参数第 {no} 项字段多于 6 个，多余字段被忽略");
+        // v0.10.0：第 7 个字段是南向协议（可省略，省略 = s7，老配置完全不受影响）
+        let protocol = match fields.get(6) {
+            Some(f) => {
+                let raw = f.as_str("协议", no)?;
+                Protocol::parse(&raw).ok_or_else(|| {
+                    CoreError::Config(format!(
+                        "控制器参数第 {no} 项「协议」无法识别: `{raw}`\
+                         （可用 s7 / cip（PLC 设备）/ cip-np（非 PLC 设备）/ mc（三菱 MC））"
+                    ))
+                })?
+            }
+            None => Protocol::S7,
+        };
+        if fields.len() > 7 {
+            warn!("控制器参数第 {no} 项字段多于 7 个，多余字段被忽略");
         }
 
         let csv_path = PathBuf::from(&csv_raw);
@@ -389,6 +491,7 @@ fn load_with(path: &Path, allow_empty_plcs: bool) -> Result<AppConfig> {
             csv,
             rack,
             slot,
+            protocol,
         });
     }
 

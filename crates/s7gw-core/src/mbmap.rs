@@ -195,6 +195,7 @@ mod tests {
                 access: Access::ReadWrite,
                 ioa: None,
                 archive_table: None,
+                cip: None,
             })
             .collect();
         PointTable {

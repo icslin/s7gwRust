@@ -159,6 +159,7 @@ mod tests {
             access: Access::ReadWrite,
             ioa: Some(i as u32 + 1),
             archive_table: Some("表1".to_string()),
+            cip: None,
         };
         PointTable {
             plc_name: "PLC1".to_string(),

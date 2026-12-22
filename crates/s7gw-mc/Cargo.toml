@@ -1,0 +1,12 @@
+[package]
+name = "s7gw-mc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "三菱 MC 协议（MELSEC Communication，3E 帧二进制）客户端：批量读 / 批量写（纯 Rust，无 FFI）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

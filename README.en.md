@@ -1,17 +1,17 @@
 # s7gw
 
-**Siemens S7 → Modbus TCP / IEC 60870-5-104 / MQTT / HTTP protocol gateway, written in Rust**
+**Siemens S7 / Mitsubishi MC / Rockwell CIP → Modbus TCP / IEC 60870-5-104 / MQTT / HTTP industrial protocol gateway, written in Rust**
 
 English | [简体中文](README.md)
 
-[![version](https://img.shields.io/badge/version-0.9.2-blue.svg)](#version-history)
+[![version](https://img.shields.io/badge/version-0.11.2-blue.svg)](#version-history)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#build)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
 `s7gw` is a Rust rewrite of the `siemens-s7-convert` project (Python + python-snap7). It polls
-Siemens S7 PLCs (S7-200 SMART / S7-1200 / S7-1500) and republishes the data over Modbus TCP
-(slave), IEC 60870-5-104 (slave), MQTT and HTTP, with a built-in web UI, SQLite history archiving
-and remote operations.
+Siemens S7 PLCs (S7-200 SMART / S7-1200 / S7-1500), Mitsubishi MC devices (Q / L / iQ-R / FX5U, 3E frame) and Rockwell CIP devices (EtherNet/IP,
+CompactLogix / ControlLogix) and republishes the data over Modbus TCP (slave), IEC 60870-5-104
+(slave), MQTT and HTTP, with a built-in web UI, SQLite history archiving and remote operations.
 
 One self-contained binary. **No `snap7.dll`**, pure Rust protocol stack. The same source builds for
 Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the target machine).
@@ -38,7 +38,9 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
 | Capability | Details |
 |---|---|
 | **S7 acquisition** | Pure Rust ISO-on-TCP / COTP / S7comm stack. One independent tokio task per PLC, parallel polling, read/write with read-after-write consistency |
-| **Point-table driven** | CSV (GBK or UTF-8, auto-detected); bool / byte / int / word / dint / dword / real; read ranges merged per area with an optional per-block byte cap |
+| **CIP acquisition** (v0.10.0) | Pure Rust EtherNet/IP encapsulation + CIP over TCP 44818; symbolic tag read/write and object attribute read/write; `cip-tags` browses a PLC's tag list and generates a point-table skeleton; non-PLC devices use preset tag names; one independent task per device |
+| **MC acquisition** (v0.11.0 / v0.11.1) | Pure Rust Mitsubishi MC protocol (MELSEC 3E frame, binary, TCP 5007); batch read/write of devices; supports D/W/R/Z/TN/CN/SD (word) and M/X/Y/B/L/S/SM (bit); bit-in-word access (`D100.3`); merged into blocks by "device + contiguous number" with a configurable words-per-request limit; configurable 16/32-bit byte order (`MC字节序`); bit devices decoded per the fixed 3E bit-map rule; one independent task per PLC |
+| **Point-table driven** | CSV (GBK or UTF-8, auto-detected); bool / byte / int / word / dint / dword / real; S7 merges read ranges per area with an optional per-block byte cap, CIP merges reads per tag with an optional element cap |
 | **Modbus TCP slave** | Hand-written MBAP/PDU, no third-party Modbus crate; FC 01/02/03/04/05/06/0F/10; one unit ID per PLC on a single port 502 |
 | **IEC 60870-5-104 slave** | Hand-written APDU/ASDU; general interrogation, spontaneous change reporting, command / setpoint downlink; bool→M_SP_NA_1, int→M_ME_NB_1, real→M_ME_NC_1 |
 | **MQTT** | Full publish on an interval (`> 0`) or change-only publish (`上报间隔 = 0`); heartbeat every 30 s in both modes; **successful writes are echoed immediately** (all points of one batch packed into a single frame); `SetProperty` downlink; automatic payload fragmentation for large point tables; exponential reconnect backoff; per-device topics and a remote-admin channel |
@@ -47,7 +49,7 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
 | **Live configuration** | Saving the config is classified into *hot* (apply now), *service* (restart only that service) or *restart* (restart the process), so changing one port never interrupts acquisition |
 | **SQLite archiving** | One database per PLC, one table per point-table column 7, monthly rotation; batch commit at most once per minute (in-memory buffer); buffer is flushed before the DB is closed on exit / disable / PLC drop |
 | **Point-table export** | Export a Modbus point table ready for SCADA / HMI import |
-| **Logging** | `logs/run.log` and `logs/write.log` separated, 20 MB × 5 rotation, colorized console with a persistent banner |
+| **Logging** | `logs/run.log` and `logs/write.log` separated; **every write record carries `｜协议 s7/cip ｜` so you can tell which protocol performed the write** (v0.10.0); 20 MB × 5 rotation, colorized console with a persistent banner |
 | **Service hosting** | Windows `watchdog` subcommand; Linux `service` subcommand generating a systemd unit (system-level runs as a normal user with only `CAP_NET_BIND_SERVICE`) |
 | **Remote operations** | `remote` mode turns a PC into a console that manages other gateways over MQTT (edit config, transfer files, restart, read logs) |
 
@@ -67,9 +69,15 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
    │ s7gw-s7    S7 stack      │        │ Protocol services        │
    │  tpkt → cotp → pdu       │        │  s7gw-modbus  slave :502 │
    │  S7Client::read/write    │        │  s7gw-iec104  slave :2404│
-   └────────────┬─────────────┘        │  s7gw-mqtt    client     │
-                │                      │  s7gw-web     HTTP + WS  │
-                │                      └───────────┬──────────────┘
+   ├──────────────────────────┤        │  s7gw-mqtt    client     │
+   │ s7gw-cip   CIP stack     │        │  s7gw-web     HTTP + WS  │
+   │  encap → epath → cip     │        └───────────┬──────────────┘
+   │  CipClient::read_tag/... │                    │
+   ├──────────────────────────┤                    │
+   │ s7gw-mc    MC stack      │                    │
+   │  3E frame (binary)       │                    │
+   │  batch read / write      │                    │
+   └────────────┬─────────────┘                    │
    ┌────────────▼──────────────────────────────────▼─────────────┐
    │  s7gw-core   protocol-independent kernel (no IO, pure)      │
    │  dtype  address  codec  point  config  config_write  diff    │
@@ -86,6 +94,8 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
 |---|---|---|
 | `s7gw-core` | Point model, address parsing, codec, config parse/rewrite, change classification, Modbus mapping, shared runtime state, point-table export | **No IO**; protocol crates only "read a byte range / write a byte range" |
 | `s7gw-s7` | Siemens S7 stack (TPKT / COTP / S7comm) | Automatic PDU fragmentation; no FFI, no DLL |
+| `s7gw-cip` | Rockwell CIP stack (EtherNet/IP encapsulation + EPATH + CIP read/write/browse) | Plain TCP 44818, no FFI; symbolic tag and object-attribute addressing; per-tag merged reads |
+| `s7gw-mc` | Mitsubishi MC stack (MELSEC 3E frame, binary) | Plain TCP 5007, no FFI; batch read 0x0401 / batch write 0x1401 (word unit); per-device merged reads |
 | `s7gw-modbus` | Modbus TCP slave | Hand-written MBAP/PDU, same exception codes as the original (`0B` = PLC offline) |
 | `s7gw-iec104` | IEC 60870-5-104 slave | Hand-written APDU/ASDU |
 | `s7gw-mqtt` | MQTT publish / subscribe / remote admin | Per-device topics, fragmentation, backoff |
@@ -142,7 +152,7 @@ logged and the next poll cycle refreshes the real value.
 | M1 | S7 stack, point table, config parsing, `check/read/watch/write` | Done |
 | M2 | `serve` gateway: polling + Modbus TCP slave + MQTT + WebAPI | Done |
 | M3 | Point-table export, split logs, IEC104 slave, SQLite archive, web config/realtime/history pages | Done |
-| M4/M5 | Rockwell CIP, Mitsubishi MC | Not started |
+| M4/M5 | Rockwell CIP, Mitsubishi MC | Done (v0.10.0 / v0.11.0) |
 
 ### Releases
 
@@ -173,14 +183,24 @@ logged and the next poll cycle refreshes the real value.
 | v0.8.8 | Disabling archiving really closes the database (including the "save after disable" path) |
 | v0.8.9 | systemd system service runs as a normal user (data no longer owned by root); S7 read-block cap |
 | **v0.9.0** | **Archive flush aligned with the original: 1-minute minimum with in-memory buffer; flush before exit / disable / PLC drop** |
-| v0.9.2 | MQTT write echo (points just written are published immediately, batched); history page: mandatory time range, ascending list and export, per-table memory of columns and time range, 8-line chart cap with notice, table switch only prepares columns, ticking a column no longer re-queries; session expiry returns to the login page; password inputs match other fields |
 | v0.9.1 | `上报间隔 = 0` means change-only publish; history page fixes (time-only columns, chart refresh, export respects selection) and column panel moved above the chart; config errors pause instead of flashing away; exe icon embedded and a one-command Windows packer |
+| v0.9.2 | MQTT write echo (points just written are published immediately, batched); history page: mandatory time range, ascending list and export, per-table memory of columns and time range, 8-line chart cap with notice, table switch only prepares columns, ticking a column no longer re-queries; session expiry returns to the login page; password inputs match other fields |
+| **v0.10.0** | **Write log records the protocol used (`｜协议 s7/cip ｜`); new CIP (EtherNet/IP) southbound protocol: PLC vs non-PLC device switch, tag browsing that generates a point table, preset tag names, per-tag merged reads, CIP point tables reusing the S7 column layout** |
+| v0.10.1 | CIP point-table tolerance (trailing commas, tag in column 9, quotes/tabs, inline notes, readable skip reasons); protocol dropdown in the web PLC list; `check` totals split per protocol |
+| v0.10.2 | CIP 16/32-bit byte order fixed (device little-endian ↔ gateway big-endian, read and write); object-attribute writes also encoded little-endian |
+| v0.10.3 | Log noise cut for archive write failures (same error printed once, then summarised every 5 min, with read-only / disk-full / file-lock hints); CIP no longer marks a device offline when only tag names are wrong (any reply means the link is alive), and identical per-tag errors are muted for 5 min |
+| v0.10.4 | `logs\*.log` deleted at runtime is recreated within a second (on Linux unlink of an open file succeeds, so the old "recreate on write error" path never fired); scanning unconfigured Modbus unit IDs no longer fills `run.log` (downgraded to DEBUG); idle archive DB connections are released and `-wal` merged when leaving the history page or logging out; empty trend queries clear the previous granularity/point info; deleted remote devices are persisted to an ignore list so retained heartbeats no longer resurrect them after a restart; toasts moved to the top with stacked, slide-down animation |
+| **v0.11.0** | **New Mitsubishi MC protocol (MELSEC 3E frame, binary, TCP 5007): batch read 0x0401 / batch write 0x1401, devices D/W/R/Z/TN/CN/SD (word) and M/X/Y/B/L/S/SM (bit), bit-in-word access (`D100.3`), merged blocks by "device + contiguous number"; protocol column accepts `mc`, IP may carry a port and a global `MC端口` provides the default; product renamed to "industrial protocol gateway"** |
+| v0.11.2 | Bit-device response length diagnostic: when a device returns more bytes than "requested words × 2" the gateway warns once and states it decodes the first N bytes as a bit map (never triggers on a conforming PLC; helps spot simulators with non-standard replies) |
+| v0.11.1 | Configurable byte order for MC values (new `MC字节序` with `le` / `le-hi` / `be` / `be-hi`, shared by reads and writes); **fixed bit-device decoding** (a 3E bit map always puts bits 0–7 in the low byte; the old big-endian read shifted every bit, so M20 came back as M28 and booleans looked garbled); `check` and the connection log print the effective byte order |
 
 ### Evolution by feature
 
 | Feature | Introduced | Enhanced in |
 |---|---|---|
 | S7 acquisition | v0.1 | v0.8.9 block cap |
+| CIP acquisition (EtherNet/IP) | v0.10.0 | symbolic tags + object attributes, tag browse to point table |
+| MC acquisition (MELSEC 3E) | v0.11.0 | word-unit batch access, bit-in-word, block merge with word cap |
 | Modbus slave | v0.2 | v0.5.0 hot restart |
 | MQTT | v0.2 | v0.7.1 topics/password, v0.7.x fragmentation, v0.8.5 backoff |
 | WebAPI + pages | v0.2 | v0.6.0 port split, v0.8.0 hashed auth, v0.8.4 chart types, v0.8.7 restart overlay |
@@ -288,6 +308,44 @@ Point-table header (fixed column order, same as the Python version):
 - `IEC104地址`: IOA; empty or `0` means "not published to IEC104"
 - `数据库表名`: archive table name; empty means "not archived"
 
+**CIP point table (v0.10.0)** keeps the same columns but with different meaning, plus two optional
+trailing columns:
+
+```csv
+名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址
+压力,int,0,0,读写,10,表2,Program:Main.压力,
+温度,real,0,0,读写,11,表2,,
+配方,real,3,0,读写,12,表2,Program:Main.配方,
+版本,word,0,0,只读,0,,,0x04/0x64/0x03
+```
+
+- `起始位置`: **array index** (for `REAL[10]`, `3` means the 4th element); empty = 0
+- `DB块地址`: **unused for CIP**; any value is ignored (kept so one layout serves both protocols)
+- `标签名` (column 8): symbolic tag; empty falls back to the point name. Use the full name for
+  program-scoped tags like `Program:Main.xxx`
+- `对象寻址` (column 9): for non-PLC devices (drives, remote IO, gateways), format `class/instance/attribute`,
+  hex accepted (`0x04/0x64/0x03`); when present it wins over the tag name
+- PLC vs non-PLC is decided by column 7 of `控制器参数` (`cip` / `cip-np`); the point table is identical
+
+CIP point tables are **lenient** (v0.10.1, learned from real files converted from S7 tables):
+
+| What the site file looks like | How it is handled |
+|---|---|
+| Extra trailing comma in the header and in every row | Accepted; extra empty columns are ignored |
+| Tag name placed in column 9 (the object-address column) | When column 8 is empty, column 9 is taken as the tag name |
+| Tag wrapped in quotes/tabs copied from Excel (`"\tProgram:Main.Temp"`) | Cleaned to `Program:Main.Temp` |
+| Inline notes in columns 9/10 ("type: bool, byte …") | Only `class/instance/attribute` shapes are treated as object addressing; the rest is ignored as a note — **the point is not dropped** |
+| Not a single valid row | The error lists the skip reasons (which line, which column) instead of just "0 points" |
+
+> **Byte order (v0.10.2)**: CIP/EtherNet/IP tag data is **little-endian** while S7 is big-endian.
+> The gateway converts automatically on the CIP side (16- and 32-bit, both read and write); there is no
+> byte-order option in the point table. bool/byte (1 byte) are unaffected. When a CIP point is exposed
+> through the Modbus slave it is still emitted in standard Modbus order (high byte first).
+
+> Note: CIP's `起始位置` is an **array index**. Byte offsets copied from an S7 table (`0.1`, `2`, `6`) mean
+> something completely different here. Use `0` (or leave it empty) for scalar tags; only fill it for arrays
+> such as `REAL[10]`.
+
 ### 2. Configuration
 
 Copy `config.sample.ini` to `config.ini` (or keep your existing site config) and edit at least
@@ -296,6 +354,7 @@ these keys:
 ```ini
 控制器参数 = [
         ('192.168.1.15',1,'SR21','pointTable/ztest.csv',0,0),
+        ('192.168.1.30',1,'L36ERM','pointTable/cip.csv',1,0,'cip'),
         ]
 
 mbtcp使能 = 1
@@ -305,6 +364,61 @@ webApi端口 = 5000
 管理服务端口 = 5008
 归档使能 = 0
 ```
+
+`控制器参数` tuple: `(IP, unit id, name, point-table path, rack, slot[, protocol])`. Omitting the 7th
+field means `s7`:
+
+| Column 7 | Meaning | rack / slot |
+|---|---|---|
+| `s7` (default) | Siemens S7 | rack / slot; `0,0` for 200 SMART, 1200, 1500 |
+| `cip` | Rockwell PLC device (tags can be browsed) | backplane port / CPU slot, usually `1,0` on ControlLogix; `0,0` = direct (CompactLogix, soft PLC) |
+| `cip-np` | Rockwell non-PLC device (preset tags or object addressing only) | same as above |
+| `mc` (v0.11.0) | Mitsubishi MC protocol (MELSEC 3E frame) | network number / target station number, `0,0` = direct CPU |
+
+**Three MC-specific differences** (they only affect `mc` devices):
+
+1. **Port**: TCP `5007` by default. FX5U often uses `5562`; either write `'192.168.1.50:5562'` in the
+   IP field, or add a global `MC端口 = 5562` (a port inside the IP wins).
+2. **Point table**: the same 9-column CSV, but column 4 holds the **device code** and column 3 the
+   **device number**:
+
+   ```csv
+   name,type,start,db,access,iec104,table,tag,object
+   supply_temp,real,100,D,rw,10,MC1,,
+   status_word,word,0,W,rw,17,MC1,,
+   fan_run,bool,20,M,rw,13,MC1,,
+   comp_enable,bool,106.0,D,rw,15,MC1,,
+   estop_in,bool,1F,X,ro,16,MC1,,
+   ```
+
+   | Item | Rule |
+   |---|---|
+   | Device codes | word: `D` `W` `R` `Z` `TN` `CN` `SD`; bit: `M` `X` `Y` `B` `L` `S` `SM` |
+   | Number base | `X` `Y` `B` `W` are **hexadecimal** (`X1F` = point 31, `0x1F` also accepted); others decimal |
+   | Bit in word | `100.3` = bit 3 of D100 (bit 0~15), must be typed `bool` |
+   | Bit devices | `bool` only (1 point = 1 bit); pairing them with `real`/`int` fails the check |
+   | Access | `X` (inputs) is read-only; writes are rejected |
+   | `读取块大小` | unit is **words** (1 word = 2 bytes = 16 bit-device points); `0` = auto-split at the 960-word 3E limit |
+
+3. **Batch access**: one 3E frame can only touch one device type, so the gateway merges by "device
+   type + contiguous number" and also swallows gaps ≤ 8 words (one fewer request beats 16 fewer
+   bytes). `check` prints how many batch reads are generated and which ranges they cover.
+
+4. **Byte order** (v0.11.1): one line in `config.ini` — `MC字节序 = le` — decides how 16-bit and
+   32-bit values are assembled. If readings are obviously wrong, try these in order:
+
+   | Value | 16-bit (word / int) | 32-bit (dword / real) | When it fits |
+   |---|---|---|---|
+   | `le` (default) | low byte first | low word first, low byte first | most common for Mitsubishi devices |
+   | `le-hi` | low byte first | **high word first**, low byte first | low byte first but words swapped |
+   | `be` | high byte first | low word first, high byte first | high byte first |
+   | `be-hi` | high byte first | **high word first**, high byte first | high byte first and words swapped |
+
+   `check` prints the effective byte order and the connection log carries a readable description.
+   Reads and writes share the same conversion, so once reads look right, writes are too.
+   **Bit devices (M/X/Y/B/L/S/SM) are not affected by this setting**: in a 3E frame they are a bit
+   map where the low byte holds bits 0–7 and the high byte holds bits 8–15. The gateway always
+   decodes it that way (fixed in v0.11.1 — earlier builds read M20 as M28 and showed garbled booleans).
 
 ### 3. Validate, then run
 
@@ -396,9 +510,9 @@ gateway side must enable `远程管理使能` and set `远程密码`.
 
 | Group | Key | Meaning |
 |---|---|---|
-| PLC | `控制器参数` | Tuple list: `(address, unit id, name, point-table path, rack, slot)`; use `0,0` for 200 SMART / 1200 / 1500 |
+| PLC | `控制器参数` | Tuple list: `(address, unit id, name, point-table path, rack, slot[, protocol])`; S7 uses `0,0` for 200 SMART / 1200 / 1500; CIP in section 2 |
 | Polling | `读取频率` | Poll period in seconds |
-| Polling | `读取块大小` | Max bytes per read block, `0` = unlimited |
+| Polling | `读取块大小` | S7: max bytes per read block; CIP: max array elements per read; `0` = unlimited |
 | Modbus | `mbtcp使能` / `mbtcp地址` / `mbtcp端口` | Default `0.0.0.0:502` |
 | MQTT | `MQTT使能` / `地址` / `端口` / `账户` / `密码` / `ID` / `设备ID` | Connection and identity |
 | MQTT | `发布主题` / `订阅主题` / `上报间隔` / `上报格式模板` | `@@@` is the payload placeholder |
@@ -433,6 +547,7 @@ do not prevent startup.
 | `s7gw read -c config.ini --plc SR21` | Read one cycle from the PLC and print every point (`--json out.json` to export) |
 | `s7gw watch -c config.ini -f 0.5` | Continuous polling, print only changed points |
 | `s7gw write -c config.ini -s "SR21@整数0=1234" --verify` | Write a point and optionally read it back |
+| `s7gw cip-tags -c config.ini --plc L36ERM -o cip.csv` | Browse a CIP device's tags and generate a point-table skeleton (v0.10.0) |
 | `s7gw serve -c config.ini` | The gateway |
 | `s7gw serve --no-services` | Polling only (load testing) |
 | `s7gw remote -c config.ini` | Remote console |
@@ -463,7 +578,7 @@ s7gw/
 ├─ config.sample.ini            sample config (copy to config.ini and edit)
 ├─ ztest.csv                    sample point table
 ├─ build-linux.ps1              static cross-build for Linux amd64/arm64
-├─ crates/{core,s7,modbus,iec104,mqtt,web,store,cli}
+├─ crates/{core,s7,cip,mc,modbus,iec104,mqtt,web,store,cli}
 ├─ docs/                        architecture, test checklist, dev log, code review
 └─ tools/                       MQTT probe and admin scripts (Python)
 ```
@@ -478,8 +593,13 @@ s7gw/
 3. IEC104 is server-only: no file transfer, no time synchronization, no energy counters.
    `dint/dword` are not published to IEC104 (32-bit integers lose precision as short floats).
 4. Archiving uses synchronous SQLite calls; a hard kill loses up to the last 60-second window.
-5. Rockwell CIP and Mitsubishi MC are not implemented; the interface is already reduced to
-   `read_area` / `write_area`.
+5. Rockwell CIP uses unconnected explicit messaging only (no ForwardOpen implicit I/O); 64-bit
+   types (LINT / LREAL) are not supported.
+6. Mitsubishi MC is **3E frame binary only**: no ASCII frame, no 1E/2E/4E. Access always uses the
+   **word unit** (the bit-unit subcommand is not implemented), and there is no random read or
+   multi-block batch read. If the PLC has a remote password set, clear it in GX Works (`0xC200`).
+7. The `read` / `watch` / `write` subcommands support S7 only; CIP / MC devices are collected with
+   `serve` (the web real-time page shows them the same way).
 
 ---
 

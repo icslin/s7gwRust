@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 s7gw-core = { path = "../s7gw-core" }
 s7gw-s7 = { path = "../s7gw-s7" }
+s7gw-cip = { path = "../s7gw-cip" }
+ s7gw-mc = { path = "../s7gw-mc" }
 s7gw-modbus = { path = "../s7gw-modbus" }
 s7gw-mqtt = { path = "../s7gw-mqtt" }
 s7gw-web = { path = "../s7gw-web" }

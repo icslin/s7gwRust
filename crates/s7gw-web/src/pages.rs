@@ -119,11 +119,21 @@ tbody tr:hover{background:var(--acc2)}
 .spinner{width:44px;height:44px;border:4px solid rgba(255,255,255,.3);
   border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
-.toast{position:fixed;right:20px;bottom:20px;background:var(--card);border:1px solid var(--line);
-  border-left:4px solid var(--acc);border-radius:10px;padding:10px 16px;box-shadow:0 4px 16px rgba(0,0,0,.15);
-  max-width:420px;font-size:13px;display:none;z-index:70;white-space:pre-wrap}
-.toast.on{display:block}
+/* 提示条（v0.10.4）：从右下角挪到**顶部居中**，从上往下落入，多条纵向层叠
+   为什么改：右下角和浏览器的下载/扩展提示、以及历史页的分页控件抢位置；
+   而且底部弹出时"最新一条"会盖住"刚才那条"，一次连点几下只能看见最后一句。 */
+.toasts{position:fixed;top:16px;left:50%;transform:translateX(-50%);
+  display:flex;flex-direction:column;align-items:center;gap:8px;
+  z-index:90;pointer-events:none;width:max-content;max-width:min(92vw,560px)}
+.toast{background:var(--card);border:1px solid var(--line);
+  border-left:4px solid var(--acc);border-radius:10px;padding:10px 16px;
+  box-shadow:0 8px 24px rgba(0,0,0,.22);font-size:13px;line-height:1.5;
+  white-space:pre-wrap;text-align:left;max-width:100%;
+  animation:toastIn .22s cubic-bezier(.2,.9,.3,1.2) both}
 .toast.bad{border-left-color:var(--err)}
+.toast.out{animation:toastOut .18s ease-in both}
+@keyframes toastIn{from{opacity:0;transform:translateY(-14px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes toastOut{to{opacity:0;transform:translateY(-10px) scale(.98)}}
 .chart-wrap{position:relative;width:100%}
 .chart-wrap svg{width:100%;height:auto;display:block}
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;margin:8px 0 2px}
@@ -171,10 +181,19 @@ fn shell(title: &str, base: &str, cur: &str, body: &str, show_remote: bool) -> S
 <script>const BASE="__BASE__";
 // 注意：这段公共脚本必须放在 <head>——页面自己的 <script> 在 body 里，
 // 浏览器是"边解析边执行"，放到底部会让页面脚本先跑、把 spin()/jget() 当成未定义。
-function toast(msg,bad){const t=document.getElementById('toast');
-  if(!t)return;
-  t.textContent=msg;t.className='toast on'+(bad?' bad':'');
-  clearTimeout(window.__tt);window.__tt=setTimeout(()=>t.className='toast',bad?6000:2500);}
+function toast(msg,bad){const box=document.getElementById('toasts');
+  if(!box)return;
+  // v0.10.4：多条并存（层叠），不再互相覆盖；最多同时 4 条，多的从最老的开始挤掉
+  const t=document.createElement('div');
+  t.className='toast'+(bad?' bad':'');
+  t.textContent=msg;
+  box.appendChild(t);
+  while(box.children.length>4) box.firstElementChild.remove();
+  const life=bad?6000:2500;
+  setTimeout(()=>{
+    t.classList.add('out');
+    setTimeout(()=>t.remove(),200);
+  },life);}
 function spin(on){const el=document.getElementById('spin');
   // 页面脚本先于 #spin 执行，先记下想要的状态，DOM 就绪后补上
   if(el){el.className=on?'on':'';window.__spinPending=null;}else{window.__spinPending=on;}}
@@ -245,7 +264,7 @@ document.addEventListener('DOMContentLoaded',()=>{
 </script>
 </head>
 <body><header>
-  <div class="brand">s7gw<small>西门子 S7 协议转换网关</small></div>
+  <div class="brand">s7gw<small>工业协议转换网关</small></div>
   <nav>__NAV__</nav>
   <div class="pill" id="status">连接中…</div>
   <a class="pill" id="who" href="__BASE__/config#account" title="当前登录账户">账户</a>
@@ -255,7 +274,7 @@ document.addEventListener('DOMContentLoaded',()=>{
 <div id="spin"><div class="spinner"></div></div>
 <!-- 进程重启遮罩（v0.8.7）：判定要重启时盖住页面，起来以后自动回登录页 -->
 <div id="reboot"><div class="rbox"><div class="spinner"></div><div id="rebootMsg">网关正在重启…</div></div></div>
-<div class="toast" id="toast"></div>
+<div class="toasts" id="toasts"></div>
 </body></html>"##;
 
     PAGE.replace("__TITLE__", title)
@@ -318,7 +337,7 @@ button:disabled{opacity:.6;cursor:not-allowed}
 code{font-family:ui-monospace,Consolas,monospace}
 </style></head><body>
 <div class="wrap"><div class="box">
-  <div class="brand">s7gw<small>西门子 S7 协议转换网关 · 管理界面</small></div>
+  <div class="brand">s7gw<small>工业协议转换网关 · 管理界面</small></div>
   <form id="f" autocomplete="on">
     <label class="f" for="u">账户</label>
     <input id="u" name="user" type="text" value="admin" autocomplete="username" autofocus>
@@ -396,7 +415,7 @@ pub fn welcome(base: &str, remote_only: bool, console: bool) -> String {
     let body = r##"
 <div class="card">
   <h2>欢迎使用 s7gw</h2>
-  <p class="desc">西门子 S7 / Modbus TCP / MQTT / IEC 104 协议转换网关（Rust 版）</p>
+  <p class="desc">西门子 S7 / 三菱 MC / 罗克韦尔 CIP / Modbus TCP / MQTT / IEC 104 工业协议转换网关（Rust 版）</p>
   <div id="sum" class="mut">正在读取运行状态…</div>
   <div class="bar" style="margin-top:16px">
     <a href="__BASE__/config"><button>参数配置</button></a>
@@ -406,7 +425,7 @@ pub fn welcome(base: &str, remote_only: bool, console: bool) -> String {
 </div>
 <div class="card">
   <h2>对外接口（组态 / 上位机用）</h2>
-  <p class="desc">在 <b>WebAPI</b> 服务的端口上（默认 5000），可以单独关掉，不影响本页面；接口固定在根路径，不受页面路由前缀影响</p>
+  <p class="desc">在 <b>WebAPI</b> 服务的端口上（默认 5100），可以单独关掉，不影响本页面；接口固定在根路径，不受页面路由前缀影响</p>
   <table>
     <thead><tr><th>接口</th><th>方法</th><th>说明</th></tr></thead>
     <tbody>
@@ -464,10 +483,12 @@ pub fn config(base: &str, console: bool) -> String {
 </div>
 <div class="card">
   <div class="head"><h2>PLC 列表</h2><button class="ghost" onclick="addPlc()">新增一台</button></div>
-  <p class="desc">对应 config.ini 的 <code>控制器参数</code>。<b>关掉"启用"开关 = 在配置文件里把该行注释掉</b>（行还在，随时能开回来；原版 Python 也能正常读）。PLC 列表改动需重启 s7gw 生效。</p>
+  <p class="desc">对应 config.ini 的 <code>控制器参数</code>。<b>关掉"启用"开关 = 在配置文件里把该行注释掉</b>（行还在，随时能开回来；原版 Python 也能正常读）。PLC 列表改动需重启 s7gw 生效。<br>
+  <b>协议</b>：<code>s7</code> 西门子（机架/卡槽填 0,0 即可）；<code>cip</code> 罗克韦尔 PLC（机架=背板端口，ControlLogix 一般填 1，卡槽=CPU 槽号，直连都填 0）；<code>cip-np</code> 罗克韦尔非 PLC 设备（点表要写预置标签名或第 9 列对象寻址）；<code>mc</code> 三菱 MC（机架/卡槽=网络号/站号，直连都填 0，IP 可写 <code>192.168.1.10:5562</code> 指定端口）。<br>
+  CIP 点表的「起始位置」是<b>数组下标</b>，「DB块地址」列忽略；MC 点表的「DB块地址」是<b>软元件代号</b>（D/M/X/Y/W/R…），「起始位置」是<b>软元件编号</b>（X/Y/B/W 按十六进制，可写 <code>100.3</code> 取 D100 第 3 位）。</p>
   <div class="tbl-wrap" style="max-height:none">
     <table><thead><tr>
-      <th>启用</th><th>名称</th><th>IP</th><th>Modbus ID</th><th>机架</th><th>槽号</th><th>点表文件</th><th></th>
+      <th>启用</th><th>名称</th><th>IP</th><th>Modbus ID</th><th>协议</th><th>机架</th><th>槽号</th><th>点表文件</th><th></th>
     </tr></thead><tbody id="plcs"></tbody></table>
   </div>
 </div>
@@ -520,7 +541,7 @@ const CARDS=[
  {t:'IEC 104 从站', d:'遥信/遥测/遥控；dint、dword 不上送（转短浮点会丢精度）', e:'iec104使能',
   f:[['iec104地址','监听地址',''],['iec104端口','端口','默认 2404'],['iec104公共地址','公共地址','默认 1']]},
  {t:'WebAPI（数据接口）', d:'给组态/上位机用：/get /post /set /points /health。可以单独关掉，管理页面照常能开', e:'webApi使能',
-  f:[['webApi地址','监听地址','0.0.0.0 表示所有网卡'],['webApi端口','端口','默认 5000']]},
+  f:[['webApi地址','监听地址','0.0.0.0 表示所有网卡'],['webApi端口','端口','默认 5100']]},
  {t:'管理界面（页面）', d:'当前这个页面所在的服务：欢迎/配置/实时/历史 + /api + /ws。和 WebAPI 同端口时自动合并', e:'管理服务使能', edef:'1',
   f:[['管理服务地址','监听地址','留空 = 跟随 WebAPI 地址'],['管理服务端口','端口','默认 5008（与原版 data_viewer 一致）'],
      ['管理服务路由','页面路由前缀','留 / 表示根路径，如 /gw']]},
@@ -533,6 +554,9 @@ const GENERAL=[
  ['重连间隔','重连间隔（秒）','PLC 掉线后等多久重连，别设太小'],
  ['写入日志使能','写入日志（1=记录）','写 plc 的流水记到 logs/write.log，需重启'],
  ['控制台行数','控制台行数（0=不限）','限行模式下每屏只保留最近 N 行，横幅常驻，需重启'],
+ // v0.11.1：MC 的两个全局项挪到页面上，现场调字节序不用再手改 config.ini
+ ['MC端口','MC 默认端口（留空=5007）','三菱 MC 的 TCP 端口；某台设备 IP 写成 ip:端口 时以 IP 为准（需重启）'],
+ ['MC字节序','MC 字节序（le/le-hi/be/be-hi）','16 位与 32 位数值的拼接方式，默认 le。读数明显不对就按 le→be→le-hi→be-hi 依次试；位软元件 M/X/Y/B/L/S 的 0/1 不受这一项影响（需重启）'],
 ];
 let cfg=null;
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -560,13 +584,19 @@ function renderCards(){
 
 function plcRow(i,p){
   const on=p.enabled!==false;   // 缺省启用（老配置里没有这个字段）
+  // v0.10.1：协议列。空串与 s7 等价（写回时只有非 s7 才输出第 7 个字段，老配置格式不变）
+  const proto=(p.protocol||'').trim()||'s7';
+  const opt=(v,t)=>`<option value="${v}" ${proto===v?'selected':''}>${t}</option>`;
   return `<tr data-i="${i}" class="${on?'':'off'}">
     <td><label class="sw"><input type="checkbox" data-p="enabled" ${on?'checked':''}><span></span></label></td>
     <td><input type="text" data-p="name" value="${esc(p.name)}" style="min-width:110px"></td>
     <td><input type="text" data-p="ip" value="${esc(p.ip)}" style="min-width:130px"></td>
     <td><input type="number" data-p="mb_id" value="${esc(p.mb_id)}" style="width:80px"></td>
-    <td><input type="number" data-p="rack" value="${esc(p.rack)}" style="width:70px"></td>
-    <td><input type="number" data-p="slot" value="${esc(p.slot)}" style="width:70px"></td>
+    <td><select data-p="protocol" style="width:150px" title="s7=西门子；cip=罗克韦尔 PLC（可浏览标签）；cip-np=罗克韦尔非 PLC（预置标签/对象寻址）；mc=三菱 MC（3E 帧，软元件 D/M/X/Y…）">
+      ${opt('s7','s7（西门子）')}${opt('cip','cip（PLC）')}${opt('cip-np','cip-np（非PLC）')}${opt('mc','mc（三菱 MC）')}
+    </select></td>
+    <td><input type="number" data-p="rack" value="${esc(p.rack)}" style="width:70px" title="S7：机架号；CIP：背板端口（ControlLogix 一般 1，直连填 0）；MC：网络号（直连填 0）"></td>
+    <td><input type="number" data-p="slot" value="${esc(p.slot)}" style="width:70px" title="S7：卡槽号；CIP：CPU 槽号（直连填 0）；MC：目标站号（直连填 0）"></td>
     <td><input type="text" data-p="csv" value="${esc(p.csv)}" style="min-width:180px"></td>
     <td><button class="ghost" onclick="this.closest('tr').remove()">删除</button></td>
   </tr>`;
@@ -575,7 +605,7 @@ function renderPlcs(){
   // 注意：不能写成 .map(plcRow)——Array.map 会把 (元素, 下标) 传进去，
   // 而 plcRow 的签名是 (下标, 元素)，直接传就会把"元素"当成下标，字段全空。
   document.getElementById('plcs').innerHTML=(cfg.plcs||[]).map((p,i)=>plcRow(i,p)).join('')
-    || `<tr><td colspan="8" class="mut">还没有 PLC，点右上角"新增一台"</td></tr>`;
+    || `<tr><td colspan="9" class="mut">还没有 PLC，点右上角"新增一台"</td></tr>`;
   // 停用的行整行淡化，一眼看出这台不采
   document.querySelectorAll('#plcs tr[data-i]').forEach(tr=>{
     const cb=tr.querySelector('input[data-p="enabled"]');
@@ -586,7 +616,7 @@ function renderPlcs(){
 function addPlc(){
   const tb=document.getElementById('plcs');
   if(tb.querySelector('.mut')) tb.innerHTML='';
-  tb.insertAdjacentHTML('beforeend',plcRow(tb.children.length,{name:'',ip:'',mb_id:1,rack:0,slot:1,csv:'ztest.csv',enabled:true}));
+  tb.insertAdjacentHTML('beforeend',plcRow(tb.children.length,{name:'',ip:'',mb_id:1,rack:0,slot:1,csv:'ztest.csv',protocol:'s7',enabled:true}));
 }
 
 async function load(){
@@ -615,7 +645,7 @@ async function save(){
     entries[el.dataset.key]=v;
   });
   const plcs=[...document.querySelectorAll('#plcs tr[data-i]')].map(tr=>{
-    const o={};tr.querySelectorAll('input[data-p]').forEach(el=>{
+    const o={};tr.querySelectorAll('input[data-p],select[data-p]').forEach(el=>{
       if(el.type==='checkbox'){o[el.dataset.p]=el.checked;return;}   // 启用开关是布尔
       o[el.dataset.p]=el.value.trim();
     });
@@ -1141,6 +1171,13 @@ function chartClear(text){
   const wrap=document.getElementById('chartWrap');
   wrap.querySelector('svg')?.remove();
   document.getElementById('legend').innerHTML='';
+  // v0.10.4：颗粒度、点数、以及悬停提示框都是"上一张图"的信息，
+  // 没数据时必须一起清掉——否则页面写着"这段时间没有数据"，下面却还挂着
+  // 上次查询的「颗粒度 5 秒 · 240 个点」，现场会以为这批数据是这个颗粒度采出来的。
+  const info=document.getElementById('chartInfo');
+  if(info)info.textContent='';
+  const tip=document.getElementById('ctip');
+  if(tip){tip.style.display='none';tip.innerHTML='';}
   chartData=null;
   let m=document.getElementById('chartMsg');
   if(!m){
@@ -1322,6 +1359,15 @@ function exportCsv(){
   if(!shown.length){toast('先在「显示列」里勾选要导出的列',true);return;}
   location.href=BASE+'/api/export.csv?'+qs({limit:100000,fields:shown.join(',')});
 }
+// v0.10.4：离开历史页就把查询用的库连接收尾
+//
+// 查询每次都是"临时只读连接"，但只读连接在 WAL 模式下不会 checkpoint、也不会删 -shm，
+// 页面查过的库会在 sqlite_data/ 下留一对缓存文件。这里在关页/切页/刷新时通知后端
+// 做一次回收（正在归档的库后端会自动跳过，不会打断采集）。
+// 用 keepalive 是因为 pagehide 之后普通 fetch 会被浏览器取消。
+addEventListener('pagehide',()=>{
+  try{fetch(BASE+'/api/history/close',{cache:'no-store',keepalive:true,credentials:'same-origin'});}catch(e){}
+});
 boot();
 </script>
 "##;

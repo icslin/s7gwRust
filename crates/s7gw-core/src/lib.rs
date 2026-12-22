@@ -27,16 +27,16 @@ pub mod point;
 pub mod runtime;
 pub mod state;
 
-pub use address::{parse_address, Address, Area};
+pub use address::{parse_address, parse_address_mc, Address, Area, McKind};
 pub use codec::{decode, encode, parse_value, set_bit, Value};
-pub use config::{load_config, load_config_no_plc, AppConfig, PlcConfig};
+pub use config::{load_config, load_config_no_plc, AppConfig, PlcConfig, Protocol};
 pub use config_write::{save as save_config, PlcRow};
 pub use diff::{diff_config, ConfigDiff, HOT_KEYS};
 pub use dtype::DataType;
 pub use error::{CoreError, Result};
 pub use export::{export_modbus_table, host_data_type, ExportResult};
 pub use mbmap::{regs_to_value, value_to_regs, CoilEntry, MbMap, RegEntry};
-pub use point::{Access, Block, BlockData, PointDef, PointTable};
+pub use point::{Access, Block, BlockData, CipTarget, PointDef, PointTable};
 pub use runtime::{Gateway, PlcState, WriteRequest, WriteSink};
 pub use state::{diff, now_ms, Snapshot};
 

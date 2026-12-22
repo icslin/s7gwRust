@@ -122,6 +122,7 @@ mod tests {
                     csv: "ztest.csv".into(),
                     rack: 0,
                     slot: 1,
+                    protocol: crate::config::Protocol::S7,
                 })
                 .collect(),
             read_freq: 1.0,

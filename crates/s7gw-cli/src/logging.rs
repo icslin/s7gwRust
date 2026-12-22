@@ -896,7 +896,15 @@ struct RotatingFile {
     /// 三种情况会把它置 true：① 启动时文件不存在 / 长度为 0；② 滚动出新文件；
     /// ③ 运行中文件被人删了、写失败后重建。已经在写的旧文件一律为 false（只追加记录）。
     need_header: bool,
+    /// 上次检查"路径还在不在"的时刻（v0.10.4）
+    ///
+    /// 见 [`Self::ensure_exists`]：Linux 上删掉正在写的日志文件不会让写入报错，
+    /// 光靠"写失败再重建"永远等不到那个错误。
+    last_check: Instant,
 }
+
+/// 多久 stat 一次日志路径（秒级足够：删除日志是人工动作，晚 1 秒重建也能接受）
+const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 impl RotatingFile {
     fn open(path: PathBuf) -> io::Result<Self> {
@@ -910,7 +918,31 @@ impl RotatingFile {
             file,
             size,
             need_header: size == 0,
+            last_check: Instant::now(),
         })
+    }
+
+    /// 日志文件（或 `logs` 目录）被删掉后重建（v0.10.4）
+    ///
+    /// ## 为什么必须做这一步
+    ///
+    /// Windows 上删一个正在写的文件会失败（句柄独占），但 **Linux / macOS 上 `rm` 会成功**：
+    /// 目录项没了，进程手里的句柄还指着那个已摘链的 inode——之后每次 `write` 都返回成功，
+    /// 内容写进一个没人能打开的文件，磁盘上再也看不到 `run.log` / `write.log`。
+    /// 老代码只在"写入报错"时才 `reopen()`，于是这个分支在 Linux 上永远进不去，
+    /// 现场表现就是"删了日志文件，之后再也不生成"。
+    ///
+    /// 所以改成定期 stat 路径本身：不存在就重新 open（顺手把 `logs` 目录建回来）。
+    fn ensure_exists(&mut self) {
+        if self.last_check.elapsed() < CHECK_EVERY {
+            return;
+        }
+        self.last_check = Instant::now();
+        if self.path.exists() {
+            return;
+        }
+        // 重建失败的下一轮还会再试（每 1 秒最多一次，不会打爆磁盘）
+        let _ = self.reopen();
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -937,6 +969,8 @@ impl RotatingFile {
     /// 横幅只在**文件新建时**写一次：日志文件是"持续追加"的东西，每次启动都插一段标题
     /// 会把记录顶得老远。删掉文件后下一次写入会自动重建（`create(true)`），并补回横幅。
     fn write_body(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // v0.10.4：先确认路径还在（Linux 上文件被删后 write 不会报错）
+        self.ensure_exists();
         if self.need_header {
             // 横幅还没登记（init 之后、log_banner 之前）就先不写，等下一次
             if let Some(h) = LOG_HEADER.get() {
@@ -953,12 +987,17 @@ impl RotatingFile {
     /// 文件被外部删掉/改名后重建（Windows 上删一个正在写的文件会失败，
     /// 但 Linux 上 `rm` 会成功——句柄还在，写进去的内容谁也看不见，所以必须能重建）
     fn reopen(&mut self) -> io::Result<()> {
+        // v0.10.4：`logs` 目录被一起删掉也要能回来
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
         let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
         self.size = size;
+        self.last_check = Instant::now();
         if size == 0 {
             self.need_header = true;
         }

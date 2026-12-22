@@ -483,6 +483,13 @@ fn config(ctx: &AdminCtx, req: &Value) -> Result<Value, String> {
                         csv: it.get("csv").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         rack: it.get("rack").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
                         slot: it.get("slot").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
+                        // v0.10.0：协议（空 = s7；`cip` / `cip-np` 写回时才会多出第 7 个字段）
+                        protocol: it
+                            .get("protocol")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
                         enabled: it
                             .get("enabled")
                             .map(|v| v.as_bool().unwrap_or(true))

@@ -1,5 +1,5 @@
 # =============================================================
-# 西门子 S7 协议转换工具 —— Rust 重构版（M1：S7 读写 + 点位转换）
+# 工业协议转换网关（S7 / 三菱 MC / 罗克韦尔 CIP）—— Rust 实现
 # 工作区结构：
 #   crates/s7gw-core  业务核心：数据类型、点位表、地址解析、字节编解码、配置
 #   crates/s7gw-s7    S7 协议栈：TPKT / COTP / S7comm 客户端（纯 Rust，无 FFI）
@@ -10,6 +10,8 @@
 members = [
     "crates/s7gw-core",
     "crates/s7gw-s7",
+    "crates/s7gw-cip",
+    "crates/s7gw-mc",
     "crates/s7gw-modbus",
     "crates/s7gw-mqtt",
     "crates/s7gw-web",
@@ -20,7 +22,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.9.2"
+version = "0.11.2"
 edition = "2021"
 license = "MIT"
 

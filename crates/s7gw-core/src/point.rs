@@ -80,6 +80,51 @@ impl Access {
     }
 }
 
+/// CIP（EtherNet/IP）点位目标（v0.10.0）
+///
+/// 一个 CIP 点位要么是**标签**（PLC 设备），要么是**对象属性**（非 PLC 设备）。
+/// 两者互斥，`object` 有值就按对象寻址走 Get/Set Attribute Single。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CipTarget {
+    /// 标签名（对象寻址时为空串）
+    ///
+    /// 支持 Logix 的层级写法：`Program:Main.Speed`、`Motor1.Cmd.Start`。
+    pub tag: String,
+    /// 数组元素下标（0 = 标量或首元素）
+    pub index: u32,
+    /// 对象寻址 `(类, 实例, 属性)`（非 PLC 设备）
+    pub object: Option<(u32, u32, u32)>,
+}
+
+impl CipTarget {
+    /// 标签点位
+    pub fn tag(name: impl Into<String>, index: u32) -> Self {
+        Self {
+            tag: name.into(),
+            index,
+            object: None,
+        }
+    }
+
+    /// 对象属性点位
+    pub fn object(class: u32, instance: u32, attribute: u32) -> Self {
+        Self {
+            tag: String::new(),
+            index: 0,
+            object: Some((class, instance, attribute)),
+        }
+    }
+
+    /// 日志/导出用的地址文本
+    pub fn label(&self) -> String {
+        match self.object {
+            Some((c, i, a)) => format!("0x{c:02X}/0x{i:02X}/0x{a:02X}"),
+            None if self.index > 0 => format!("{}[{}]", self.tag, self.index),
+            None => self.tag.clone(),
+        }
+    }
+}
+
 /// 单个点位定义
 #[derive(Debug, Clone)]
 pub struct PointDef {
@@ -97,6 +142,8 @@ pub struct PointDef {
     pub ioa: Option<u32>,
     /// 归档表名（M3 用）
     pub archive_table: Option<String>,
+    /// CIP 目标（v0.10.0）；S7 点位为 `None`
+    pub cip: Option<CipTarget>,
 }
 
 impl PointDef {
@@ -259,6 +306,8 @@ impl PointTable {
                 access,
                 ioa,
                 archive_table,
+                // S7 点位不带 CIP 目标
+                cip: None,
             });
         }
 
@@ -291,12 +340,360 @@ impl PointTable {
         self.blocks = build_blocks(&self.points, limit);
     }
 
+    /// 从 CSV 解析 **CIP** 点位表（v0.10.0）
+    ///
+    /// 列定义沿用 S7 点表，只是含义变了两列（其余完全一致，一张表两种协议不再有两套模板）：
+    ///
+    /// ```csv
+    /// 名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址
+    /// 主轴转速,real,0,0,读写,10,,Program:Main.SpindleSpeed,
+    /// 料仓料位[3],int,3,0,读写,11,,Level,          # 第 8 列标签名 + 第 3 列下标=数组元素
+    /// 变频器频率,real,0,0,读写,12,,,0x04/0x64/0x03 # 第 9 列 = 对象寻址（非 PLC 设备）
+    /// ```
+    ///
+    /// - 「起始位置」= **数组元素下标**（CIP 没有字节偏移），可空；
+    /// - 「DB块地址」= **忽略**（留 0 或空都行，CIP 没这个概念）；
+    /// - 第 8 列「标签名」= 可选，为空就用「名称」本身当标签名（大多数现场这样最省事）；
+    /// - 第 9 列「对象寻址」= 可选，`类/实例/属性`（支持 `0x04` 十六进制写法）。
+    ///
+    /// 为什么不让「起始位置」当字节偏移：CIP 读的是"标签 + 元素下标"，没有连续字节空间，
+    /// 强行映射成字节偏移会让点表看起来像 S7 而行为完全不同，反而更容易配错。
+    pub fn from_csv_cip(plc_name: &str, mb_id: u8, path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(CoreError::io(path, std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "点位表文件不存在",
+            )));
+        }
+        let text = read_text(path)?;
+        let mut points: Vec<PointDef> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let file_label = path.display().to_string();
+        // v0.10.1：记录前几条"被跳过"的原因，全部跳过时拼进错误信息，
+        // 否则现场只看到"没有任何有效 CIP 点位"，完全不知道该改哪一行
+        let mut skips: Vec<String> = Vec::new();
+
+        for (line_no, raw_line) in text.lines().enumerate() {
+            let line_no = line_no + 1;
+            if line_no == 1 || raw_line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = raw_line.split(',').map(|c| c.trim()).collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let Some(dtype) = DataType::parse(cols[1]) else {
+                // 第 2 列不是合法类型：说明行、注释行都走这里，不算错
+                continue;
+            };
+            let name = cols[0].to_string();
+            if name.is_empty() {
+                warn!("[{file_label}:{line_no}] 点位名称为空，已跳过");
+                skips.push(format!("第 {line_no} 行：点位名称为空"));
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                warn!("[{file_label}:{line_no}] 点位名称 `{name}` 重复，保留首条定义");
+                continue;
+            }
+
+            // 「起始位置」= 数组下标（空 → 0）；写成 `3.1` 这种带位号的形式只取整数部分并提示
+            let idx_text = cols[2].trim();
+            let index = if idx_text.is_empty() {
+                0
+            } else {
+                let head = idx_text.split('.').next().unwrap_or("").trim();
+                match head.parse::<u32>() {
+                    Ok(v) => {
+                        if idx_text.contains('.') {
+                            warn!(
+                                "[{file_label}:{line_no}] CIP 点位 `{name}` 的「起始位置」按数组下标处理，位号部分被忽略"
+                            );
+                        }
+                        v
+                    }
+                    Err(_) => {
+                        warn!(
+                            "[{file_label}:{line_no}] CIP 点位 `{name}` 的「起始位置」`{idx_text}` 不是数组下标，按 0 处理"
+                        );
+                        0
+                    }
+                }
+            };
+
+            // 第 9 列：对象寻址（非 PLC 设备）
+            //
+            // v0.10.1 容错：现场大量点表是从 S7 点表改过来的，最后一列常常是行内说明文字，
+            // 甚至标签名被写到了这一列。所以这里只认"形状像对象寻址"的内容（3 段数字），
+            // 其余一律当说明文字丢掉，绝不因此把整条点位跳过。
+            let mut object: Option<(u32, u32, u32)> = None;
+            for (ci, label) in [(8usize, "第 9 列"), (9usize, "第 10 列")] {
+                let Some(raw) = cols.get(ci).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !looks_like_object(raw) {
+                    continue;
+                }
+                match parse_object_path(raw) {
+                    Ok(t) => {
+                        object = Some(t);
+                        break;
+                    }
+                    Err(e) => {
+                        // 形状像但解析不了（例如 `0xZZ/1/2`）：提示后忽略这一列，点位继续按标签名处理
+                        warn!("[{file_label}:{line_no}] {label} 点位 `{name}` {e}，已忽略该列");
+                        skips.push(format!("第 {line_no} 行：{label} {e}"));
+                    }
+                }
+            }
+
+            // 第 8 列：标签名（空则用点位名称）
+            //
+            // v0.10.1 容错：① 去掉 Excel/复制粘贴带进来的引号与制表符；
+            // ② 第 8 列为空时，看第 9 列是不是"被错放过来的标签名"（不是对象寻址就认它）。
+            let tag7 = cols.get(7).map(|s| clean_tag(s)).unwrap_or_default();
+            let tag = if !tag7.is_empty() {
+                tag7
+            } else if object.is_none() {
+                let tag8 = cols.get(8).map(|s| clean_tag(s)).unwrap_or_default();
+                if !tag8.is_empty() {
+                    // 说明文字通常很长且含标点，这里只做长度兜底：超过 64 个字符当成说明
+                    if tag8.chars().count() <= 64 {
+                        tag8
+                    } else {
+                        name.clone()
+                    }
+                } else {
+                    name.clone()
+                }
+            } else {
+                name.clone()
+            };
+            if object.is_none() && tag.is_empty() {
+                warn!("[{file_label}:{line_no}] 点位 `{name}` 没有标签名，已跳过");
+                continue;
+            }
+
+            let access = Access::parse(cols.get(4).copied().unwrap_or("读写"));
+            let ioa = cols.get(5).and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
+            let archive_table = cols
+                .get(6)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            let cip = match object {
+                Some((c, i, a)) => CipTarget::object(c, i, a),
+                None => CipTarget::tag(tag, index),
+            };
+            let index = points.len();
+            points.push(PointDef {
+                index,
+                name,
+                dtype,
+                // CIP 点位的 `addr` 只用于"地址列显示"和通用校验：区域 CIP、byte=元素下标
+                addr: Address {
+                    area: Area::Cip,
+                    byte: cip.index,
+                    bit: None,
+                },
+                access,
+                ioa,
+                archive_table,
+                cip: Some(cip),
+            });
+        }
+
+        if points.is_empty() {
+            // 把跳过原因带出去：现场面对"0 个点位"时最想知道的是"哪一列写错了"
+            let hint = if skips.is_empty() {
+                "没有任何有效 CIP 点位（检查第 1 行表头是否为 `名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址`，以及数据类型是否在支持范围内）".to_string()
+            } else {
+                format!(
+                    "没有任何有效 CIP 点位。跳过原因：{}",
+                    skips.iter().take(3).cloned().collect::<Vec<_>>().join("；")
+                )
+            };
+            return Err(CoreError::Csv {
+                file: file_label,
+                line: 0,
+                msg: hint,
+            });
+        }
+
+        Ok(Self {
+            plc_name: plc_name.to_string(),
+            mb_id,
+            points,
+            // CIP 不用"字节块"，读取计划由 s7gw-cip 按标签合并；这里保持空
+            blocks: Vec::new(),
+            block_limit: 0,
+            source: path.to_path_buf(),
+        })
+    }
+
+    /// 从 CSV 解析 **三菱 MC** 点位表（v0.11.0）
+    ///
+    /// 列定义继续沿用同一张 9 列表，只是"地址"两列换了含义：
+    ///
+    /// ```csv
+    /// 名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址
+    /// 回风温度,real,100,D,读写,10,,,
+    /// 风机运行,bool,20,M,读写,11,,,
+    /// 急停输入,bool,1F,X,只读,12,,,
+    /// 压缩机使能,bool,100.3,D,读写,13,,,# D100 的第 3 位
+    /// ```
+    ///
+    /// | 列 | MC 下的含义 |
+    /// |----|-------------|
+    /// | 第 3 列「起始位置」 | **软元件编号**；X/Y/B/W 按十六进制解析；可写 `编号.位`（字软元件取位，位号 0~15） |
+    /// | 第 4 列「DB块地址」 | **软元件代号**：`D`/`W`/`R`/`Z`/`TN`/`CN`/`SD`/`M`/`X`/`Y`/`B`/`L`/`S`/`SM` |
+    /// | 第 8/9 列 | 忽略（当备注） |
+    ///
+    /// 两条硬约束（现场配错最容易踩）：
+    /// 1. **非 bool 点位不能配位软元件**（M/X/Y/B/L/S/SM）——位软元件按 16 点/字打包，
+    ///    一个 int 没有对应语义。要读字就用 D/W/R。
+    /// 2. **bool 点位配字软元件时必须指定位号**（`100.3`），否则按位 0 处理并在启动时提示
+    ///    ——和 S7 的 `0.1` 写法保持一致，现场不用记两套规则。
+    pub fn from_csv_mc(plc_name: &str, mb_id: u8, path: impl AsRef<Path>) -> Result<Self> {
+        use crate::address::{parse_address_mc, McKind};
+
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(CoreError::io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "点位表文件不存在"),
+            ));
+        }
+        let text = read_text(path)?;
+        let mut points: Vec<PointDef> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let file_label = path.display().to_string();
+        let mut skips: Vec<String> = Vec::new();
+
+        for (line_no, raw_line) in text.lines().enumerate() {
+            let line_no = line_no + 1;
+            if line_no == 1 || raw_line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = raw_line.split(',').map(|c| c.trim()).collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let Some(dtype) = DataType::parse(cols[1]) else {
+                // 第 2 列不是合法类型：说明行/注释行都走这里，不算错
+                continue;
+            };
+            let name = cols[0].to_string();
+            if name.is_empty() {
+                warn!("[{file_label}:{line_no}] 点位名称为空，已跳过");
+                skips.push(format!("第 {line_no} 行：点位名称为空"));
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                warn!("[{file_label}:{line_no}] 点位名称 `{name}` 重复，保留首条定义");
+                continue;
+            }
+
+            // 第 4 列 = 软元件代号
+            let kind_text = cols[3].trim();
+            let Some(kind) = McKind::parse(kind_text) else {
+                let msg = format!(
+                    "「DB块地址」列应为 MC 软元件代号（如 D/M/X/Y），实际是 `{kind_text}`"
+                );
+                warn!("[{file_label}:{line_no}] 点位 `{name}` {msg}，已跳过");
+                skips.push(format!("第 {line_no} 行：{msg}"));
+                continue;
+            };
+
+            // 第 3 列 = 软元件编号（可带 .位）
+            let addr = match parse_address_mc(kind, cols[2]) {
+                Ok(a) => a,
+                Err(e) => {
+                    warn!("[{file_label}:{line_no}] 点位 `{name}` {e}，已跳过");
+                    skips.push(format!("第 {line_no} 行：{e}"));
+                    continue;
+                }
+            };
+
+            // 非 bool 配位软元件：直接拒绝并说清怎么改
+            if dtype != DataType::Bool && kind.is_bit() {
+                let msg = format!(
+                    "点位 `{name}` 是 {} 类型却配了位软元件 `{}`（位软元件只能配 bool；要读字请改用 D/W/R）",
+                    dtype.as_str(),
+                    kind.label()
+                );
+                warn!("[{file_label}:{line_no}] {msg}，已跳过");
+                skips.push(format!("第 {line_no} 行：{msg}"));
+                continue;
+            }
+            // bool 配位软元件却又写了 `.位`：位软元件本身就是"点"，没有字内位
+            if dtype == DataType::Bool && kind.is_bit() && addr.bit.is_some() {
+                let msg = format!(
+                    "点位 `{name}` 是位软元件 `{}`，不能再带位号（写成 `{}{}` 即可）",
+                    kind.label(),
+                    kind.label(),
+                    addr.byte
+                );
+                warn!("[{file_label}:{line_no}] {msg}，已跳过");
+                skips.push(format!("第 {line_no} 行：{msg}"));
+                continue;
+            }
+
+            let access = Access::parse(cols.get(4).copied().unwrap_or("读写"));
+            let ioa = cols
+                .get(5)
+                .and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
+            let archive_table = cols
+                .get(6)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            let index = points.len();
+            points.push(PointDef {
+                index,
+                name,
+                dtype,
+                addr,
+                access,
+                ioa,
+                archive_table,
+                // CIP 专用字段，MC 点位留空
+                cip: None,
+            });
+        }
+
+        if points.is_empty() {
+            let hint = if skips.is_empty() {
+                "没有任何有效 MC 点位（检查第 1 行表头是否为 `名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址`；第 4 列写软元件代号 D/M/X/Y…；数据类型是否在支持范围内）".to_string()
+            } else {
+                format!(
+                    "没有任何有效 MC 点位。跳过原因：{}",
+                    skips.iter().take(3).cloned().collect::<Vec<_>>().join("；")
+                )
+            };
+            return Err(CoreError::Csv {
+                file: file_label,
+                line: 0,
+                msg: hint,
+            });
+        }
+
+        Ok(Self {
+            plc_name: plc_name.to_string(),
+            mb_id,
+            points,
+            // MC 的读取计划由 s7gw-mc 按"软元件 + 连续编号"合并，这里同样保持空
+            blocks: Vec::new(),
+            block_limit: 0,
+            source: path.to_path_buf(),
+        })
+    }
+
     /// 按名称查点位
     pub fn point(&self, name: &str) -> Option<&PointDef> {
         self.points.iter().find(|p| p.name == name)
-    }
-
-    /// 点位数量
+    }    /// 点位数量
     pub fn len(&self) -> usize {
         self.points.len()
     }
@@ -346,6 +743,64 @@ impl PointTable {
             })
             .collect()
     }
+}
+
+/// 清洗 CSV 单元格里的标签名
+///
+/// 现场点表多数是 Excel 编辑后另存为 CSV 的，从 S7 点表复制粘贴时常带上：
+/// 前导制表符、成对的英文/中文引号、不间断空格（U+00A0）。这些都留着会让 CIP
+/// 按"精确符号名"匹配时全部读不到，报的还是设备侧 0x2107（符号不存在）——
+/// 排查方向会被彻底带偏，所以在这里一次性洗干净。
+fn clean_tag(raw: &str) -> String {
+    // 两端所有引号类字符（含中文引号）一起去掉，避免按字节切片踩到 UTF-8 边界
+    let s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'));
+    s.chars()
+        .filter(|c| !matches!(c, '\t' | '\u{00A0}' | '\u{FEFF}'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 是否"形状像"对象寻址（`类/实例/属性`，3 段且每段是十进制或 0x 十六进制）
+///
+/// 只做形状判断，不做取值校验：形状对了才调用 `parse_object_path` 去解析，
+/// 形状不对的一律当行内说明文字忽略（S7 点表沿用的习惯）。
+fn looks_like_object(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts.iter().all(|p| {
+        let t = p.trim().replace('_', "");
+        if t.is_empty() {
+            return false;
+        }
+        match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).is_ok(),
+            None => t.parse::<u32>().is_ok(),
+        }
+    })
+}
+
+/// 解析 CIP 对象寻址文本：`类/实例/属性`，每段支持十进制或 `0x` 十六进制
+fn parse_object_path(raw: &str) -> std::result::Result<(u32, u32, u32), String> {
+    let parts: Vec<&str> = raw.split('/').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(format!("对象寻址应为 `类/实例/属性`，实际 `{raw}`"));
+    }
+    let mut v = [0u32; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let t = p.replace('_', "");
+        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16)
+        } else {
+            t.parse::<u32>()
+        };
+        v[i] = parsed.map_err(|_| format!("对象寻址第 {} 段不是整数: `{p}`", i + 1))?;
+    }
+    Ok((v[0], v[1], v[2]))
 }
 
 /// 按区域合并点位，生成读取块集合
@@ -417,6 +872,7 @@ mod tests {
             access: Access::ReadOnly,
             ioa: None,
             archive_table: None,
+            cip: None,
         }
     }
 
@@ -477,5 +933,70 @@ mod tests {
         a.index = 0;
         let b = build_blocks(&[a, b0], 50);
         assert_eq!(b.len(), 2);
+    }
+
+    /// 写一个临时点表文件（testing 用）
+    fn write_csv(name: &str, text: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(name);
+        std::fs::write(&p, text.as_bytes()).unwrap();
+        p
+    }
+
+    #[test]
+    fn cip_csv_tolerates_tag_in_ninth_column_and_inline_notes() {
+        // v0.10.1 现场真实文件形态：从 S7 点表改过来，
+        // 表头多一个尾逗号、标签名错位到第 9 列（带引号和制表符）、第 10 列是行内说明
+        let text = concat!(
+            "名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址,\n",
+            "布尔0,bool,0,1,读写,4000,表A,,Program:Main.Run,\n",
+            "浮点0,real,0.1,1,读写,4001,表A,,\"\tProgram:Main.Temp\",类型：bool、byte、int\n",
+            "浮点2,real,6,1,读写,4002,表A,,Program:Main.ValvePos,起始位置：数组下标\n",
+            "整数0,int,0,-1,读写,4003,表A,,\"\tpoint_6\",DB块地址：CIP 忽略\n",
+        );
+        let p = write_csv("s7gw_cip_misaligned.csv", text);
+        let t = PointTable::from_csv_cip("L36ERM", 21, &p).expect("应能解析");
+        assert_eq!(t.len(), 4);
+        // 标签名取自第 9 列，且引号/制表符被清掉
+        assert_eq!(t.points[0].cip.as_ref().unwrap().tag, "Program:Main.Run");
+        assert_eq!(t.points[1].cip.as_ref().unwrap().tag, "Program:Main.Temp");
+        assert_eq!(t.points[2].cip.as_ref().unwrap().tag, "Program:Main.ValvePos");
+        assert_eq!(t.points[3].cip.as_ref().unwrap().tag, "point_6");
+        // 说明文字不能被当成对象寻址
+        assert!(t.points[3].cip.as_ref().unwrap().object.is_none());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cip_csv_reads_tag_and_object_columns() {
+        // 标准 9 列：第 8 列标签名、第 9 列对象寻址，两者都认出
+        let text = concat!(
+            "名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址\n",
+            "温度,real,3,0,读写,10,表B,Program:Main.温度,\n",
+            "版本,word,0,0,只读,0,,,0x04/0x64/0x03\n",
+            "温度2,int,0,0,读写,11,表B,,\n",
+        );
+        let p = write_csv("s7gw_cip_standard.csv", text);
+        let t = PointTable::from_csv_cip("L36ERM", 21, &p).expect("应能解析");
+        assert_eq!(t.len(), 3);
+        // 下标 3 → addr.byte = 3
+        assert_eq!(t.points[0].addr.byte, 3);
+        assert_eq!(t.points[0].cip.as_ref().unwrap().tag, "Program:Main.温度");
+        assert_eq!(
+            t.points[1].cip.as_ref().unwrap().object,
+            Some((0x04, 0x64, 0x03))
+        );
+        // 标签名留空 → 回退点名称
+        assert_eq!(t.points[2].cip.as_ref().unwrap().tag, "温度2");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn cip_csv_all_invalid_reports_reason() {
+        // 全是非法行时，错误信息要带"为什么"，不能只说 0 个点位
+        let text = "名称,数据类型,起始位置\n,,\n,,,\n";
+        let p = write_csv("s7gw_cip_invalid.csv", text);
+        let e = PointTable::from_csv_cip("L36ERM", 21, &p).unwrap_err().to_string();
+        assert!(e.contains("没有任何有效 CIP 点位"), "实际: {e}");
+        let _ = std::fs::remove_file(&p);
     }
 }

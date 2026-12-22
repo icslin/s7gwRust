@@ -158,7 +158,10 @@ fn resolve(gw: &Gateway, unit: u8) -> Option<Arc<PlcState>> {
 fn dispatch(gw: &Gateway, unit: u8, pdu: &[u8]) -> Vec<u8> {
     let fc = pdu.first().copied().unwrap_or(0);
     let Some(st) = resolve(gw, unit) else {
-        warn!("Modbus 请求的单元号 {unit} 没有对应 PLC（已配置: {}）", unit_list(gw));
+        // v0.10.4：单元号没配 PLC 属于"上位机扫站"的常态（扫描工具会从 1 试到 255），
+        // 每个号打一条 WARN 会把 run.log 刷满，而且现场无从处理。
+        // 只在 -vv（debug）时才输出，方便调试自己确认"到底扫了哪些号"。
+        debug!("Modbus 请求的单元号 {unit} 没有对应 PLC（已配置: {}）", unit_list(gw));
         return exception(fc, EX_GATEWAY_NO_RESPONSE);
     };
     let snap = st.snapshot();

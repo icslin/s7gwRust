@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use s7gw_cip::CipConfig;
 use s7gw_core::{parse_value, Access, AppConfig, DataType, PlcConfig, PointTable, Value};
+use s7gw_mc::{McConfig, McDataOrder};
 use s7gw_s7::{S7Client, S7Config};
 
 /// 一台 PLC 的运行时装配结果
@@ -35,6 +37,72 @@ pub fn s7_config(cfg: &PlcConfig, trace: bool) -> S7Config {
     }
 }
 
+/// 由 PLC 配置生成 CIP 连接参数（v0.10.0）
+///
+/// CIP 侧沿用元组里的「机架/卡槽」两列，但含义变成 EtherNet/IP 的背板路由：
+/// - `机架` = 背板端口号（ControlLogix 背板是 1）
+/// - `卡槽` = CPU 所在槽号
+/// - 两列都填 0 = **直连**（CompactLogix 这类 CPU 自带网口，不包 Unconnected Send）
+///
+/// 这样现场既有配置一个字段都不用改：S7 的 `(0,0)` 正好也是 CIP 最常见的直连写法。
+pub fn cip_config(cfg: &PlcConfig) -> CipConfig {
+    let mut c = CipConfig::new(cfg.ip.clone());
+    if cfg.rack != 0 || cfg.slot != 0 {
+        // 端口号 0 没有意义，用户只填了槽号时按背板端口 1 处理
+        c.route = Some((cfg.rack.max(1), cfg.slot));
+    }
+    c.connect_timeout = Duration::from_secs(5);
+    c.io_timeout = Duration::from_secs(3);
+    c
+}
+
+/// 由 PLC 配置生成 MC 连接参数（v0.11.0）
+///
+/// - IP 字段可以写成 `192.168.1.10:5562`（FX5U 这类默认端口不是 5007 的机型）；
+/// - 「机架/卡槽」两列在 MC 下的含义变成 3E 帧头里的**网络号 / 站号**：
+///   `机架` = 网络号（0 = 本站网络）、`卡槽` = 请求目标站号（0 = 本站）。
+///   两列都填 0（现场绝大多数）就是"直连本机 CPU"，与 S7 的默认写法完全一致；
+/// - `MC端口`（config.ini 可选）给一个全局默认端口，IP 里写了端口则以 IP 为准。
+pub fn mc_config(cfg: &PlcConfig, default_port: Option<u16>, order: McDataOrder) -> McConfig {
+    let mut c = McConfig::new(cfg.ip.clone());
+    // 只有 IP 里没显式写端口时，才用 config.ini 的全局默认值
+    if !cfg.ip.trim().contains(':') {
+        if let Some(p) = default_port.filter(|p| *p != 0) {
+            c.port = p;
+        }
+    }
+    c.header.network = cfg.rack;
+    c.header.station = cfg.slot;
+    c.connect_timeout = Duration::from_secs(5);
+    c.io_timeout = Duration::from_secs(3);
+    // v0.11.1：数据区字节序（全局键 `MC字节序`，默认 le）
+    c.order = order;
+    c
+}
+
+/// 解析全局键 `MC字节序`（v0.11.1）
+///
+/// 取值 `le`（默认）/ `le-hi` / `be` / `be-hi`；写错时给一条告警并退回默认，
+/// 不让一个拼写错误把整机挡住（现场最怕"改了配置起不来"）。
+pub fn mc_order(cfg: &AppConfig) -> McDataOrder {
+    let Some(raw) = cfg.get("MC字节序") else {
+        return McDataOrder::default();
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return McDataOrder::default();
+    }
+    match McDataOrder::parse(raw) {
+        Some(o) => o,
+        None => {
+            tracing::warn!(
+                "配置 `MC字节序 = {raw}` 无法识别（可选 le / le-hi / be / be-hi），按默认 le 处理"
+            );
+            McDataOrder::default()
+        }
+    }
+}
+
 /// 装载所有（或用 --plc 指定的）PLC 的点位表
 pub fn load_tables(config: &AppConfig, only: Option<&str>) -> Result<Vec<LoadedPlc>, String> {
     let selected = config.select(only).map_err(|e| e.to_string())?;
@@ -53,9 +121,19 @@ pub fn load_tables(config: &AppConfig, only: Option<&str>) -> Result<Vec<LoadedP
                 plc.csv.display()
             ));
         }
-        let mut table = PointTable::from_csv(&plc.name, plc.mb_id, &plc.csv)
-            .map_err(|e| format!("PLC `{}` 点位表解析失败: {e}", plc.name))?;
-        if block_limit > 0 {
+        // 按协议选解析器：CIP 点表把「起始位置」当数组下标、第 8/9 列是标签名/对象寻址；
+        // MC 点表把「DB块地址」当软元件代号、「起始位置」当软元件编号（v0.11.0）
+        let mut table = if plc.protocol.is_mc() {
+            PointTable::from_csv_mc(&plc.name, plc.mb_id, &plc.csv)
+                .map_err(|e| format!("MC 设备 `{}` 点位表解析失败: {e}", plc.name))?
+        } else if plc.protocol.is_cip() {
+            PointTable::from_csv_cip(&plc.name, plc.mb_id, &plc.csv)
+                .map_err(|e| format!("CIP 设备 `{}` 点位表解析失败: {e}", plc.name))?
+        } else {
+            PointTable::from_csv(&plc.name, plc.mb_id, &plc.csv)
+                .map_err(|e| format!("PLC `{}` 点位表解析失败: {e}", plc.name))?
+        };
+        if block_limit > 0 && !plc.protocol.is_cip() && !plc.protocol.is_mc() {
             table.set_block_limit(block_limit);
         }
         out.push(LoadedPlc {
@@ -233,8 +311,17 @@ pub fn lint_table(table: &PointTable) -> Vec<String> {
         ));
     }
     for p in &table.points {
-        if p.dtype == DataType::Bool && p.addr.bit.is_none() {
-            warns.push(format!("bool 点位 `{}` 未指定位号，按位 0 处理", p.name));
+        // CIP 点位没有"位号"概念（BOOL 是独立标签）；
+        // MC 的位软元件（M/X/Y/B/L/S/SM）本身就是"一个点"，也没有位号
+        let mc_bit = p.addr.area.mc_kind().map_or(false, |k| k.is_bit());
+        if p.cip.is_none() && !mc_bit && p.dtype == DataType::Bool && p.addr.bit.is_none() {
+            // MC 的位号范围是 0~15（一个字 16 位），提示文案要跟协议对上
+            let hint = if p.addr.area.mc_kind().is_some() {
+                "按位 0 处理（MC 一个字 16 位，位号 0~15，写成 `100.3` 这种）"
+            } else {
+                "按位 0 处理"
+            };
+            warns.push(format!("bool 点位 `{}` 未指定位号，{hint}", p.name));
         }
     }
     warns

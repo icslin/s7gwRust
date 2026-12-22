@@ -1,0 +1,12 @@
+[package]
+name = "s7gw-cip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EtherNet/IP (CIP) 客户端：RegisterSession / Read Tag / Write Tag / 标签浏览（纯 Rust，无 FFI）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

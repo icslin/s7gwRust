@@ -12,7 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 首发日期（M1 交付日）
 pub const FIRST_RELEASE: &str = "2026年12月17日";
 /// 更新日期：每次发版手改这一行（编译期拿不到构建日期，除非加 build.rs，不值得）
-pub const UPDATE_DATE: &str = "2026年12月20日";
+pub const UPDATE_DATE: &str = "2026年12月22日";
 
 /// 仓库地址 / 博客 / 邮箱 / 声明
 const REPO: &str = "https://gitee.com/icsteam/siemens-s7-convert";
@@ -20,7 +20,7 @@ const BLOG: &str = "https://blog.icsteam.cn";
 const MAIL: &str = "i@icssteam.cn";
 const DECL: &str = "使用 tokio / axum / rusqlite / rumqttc 等开源库";
 /// 一句话功能：现场贴图问"这是干嘛的"时能自证
-const WHAT: &str = "S7 -> Modbus TCP / IEC 104 / MQTT / HTTP";
+const WHAT: &str = "S7 / MC / CIP -> Modbus TCP / IEC 104 / MQTT / HTTP";
 
 /// 控制台横幅（3 行标题 + 信息区，颜色分层；原生绘制与 VT 终端都能显示）
 ///
@@ -56,7 +56,7 @@ pub fn console_text() -> String {
     s.push_str(&format!(
         " {}  {}  {}\r\n",
         c("1;96", "s7gw", true),
-        c("96", "西门子 S7 协议转换网关", true),
+        c("96", "工业协议转换网关", true),
         c("90", &format!("v{VERSION}"), true)
     ));
     s.push_str(&format!(" {}\r\n", c("90", WHAT, true)));
@@ -110,7 +110,7 @@ pub fn console_text() -> String {
 /// 写进日志的横幅（纯文本，去掉所有颜色）
 pub fn plain_text() -> String {
     let lines = [
-        format!(" s7gw  西门子 S7 协议转换网关  v{VERSION}"),
+        format!(" s7gw  工业协议转换网关  v{VERSION}"),
         format!(" {WHAT}"),
         " --------------------------------------------------".to_string(),
         " 作者：工控万金油".to_string(),

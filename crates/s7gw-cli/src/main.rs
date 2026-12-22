@@ -11,8 +11,10 @@
 
 mod app;
 mod banner;
+mod cip_task;
 mod collector;
 mod logging;
+mod mc_task;
 mod render;
 
 use std::collections::HashMap;
@@ -33,7 +35,7 @@ use collector::{poller, Cycle};
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser, Debug)]
-#[command(name = "s7gw", version, about = "西门子 S7 读写与协议转换（Rust 重构版 · M3）")]
+#[command(name = "s7gw", version, about = "工业协议转换网关：S7 / MC / CIP → Modbus TCP / IEC 104 / MQTT / HTTP")]
 struct Cli {
     /// 配置文件路径
     #[arg(short = 'c', long, global = true, default_value = "config.ini", value_name = "FILE")]
@@ -69,6 +71,24 @@ enum Cmd {
     Watchdog(WatchdogArgs),
     /// 生成（可选安装）systemd 服务，按当前用户（Linux）
     Service(ServiceArgs),
+    /// 浏览 CIP 设备里的标签（PLC 设备），并可直接生成点表 CSV 骨架
+    CipTags(CipTagsArgs),
+}
+
+#[derive(Args, Debug)]
+struct CipTagsArgs {
+    /// 只浏览指定设备（默认全部 CIP 设备）
+    #[arg(short = 'p', long)]
+    plc: Option<String>,
+    /// 把扫描结果写成点表 CSV（列顺序与 serve 用的一致，可直接拿来改）
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// 每个数组标签最多生成几个元素行（默认 16，0 = 只生成首元素）
+    #[arg(long, value_name = "N", default_value_t = 16)]
+    elements: u32,
+    /// 只列标签名（一行一个），不打印表格
+    #[arg(long)]
+    quiet: bool,
 }
 
 #[derive(Args, Debug)]
@@ -374,10 +394,97 @@ fn run(cli: Cli) -> Res<()> {
             Some(Cmd::Write(args)) => cmd_write(&cfg, args, cli.trace).await,
             Some(Cmd::Serve(args)) => cmd_serve(&cfg, args, cli.trace).await,
             Some(Cmd::Remote(args)) => cmd_remote(&cfg, args).await,
+            Some(Cmd::CipTags(args)) => cmd_cip_tags(&cfg, args).await,
             // 上面两个分支已经提前返回了
             Some(Cmd::Watchdog(_)) | Some(Cmd::Service(_)) => Ok(()),
         }
     })
+}
+
+// =====================================================================
+// cip-tags —— 浏览 CIP 设备标签 / 生成点表骨架（v0.10.0）
+// =====================================================================
+
+/// 点表 CSV 的表头（CIP 版：第 8/9 列是标签名与对象寻址）
+const CIP_CSV_HEADER: &str = "名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址";
+
+async fn cmd_cip_tags(cfg: &AppConfig, args: CipTagsArgs) -> Res<()> {
+    let selected = cfg.select(args.plc.as_deref())?;
+    let targets: Vec<&s7gw_core::PlcConfig> = selected
+        .iter()
+        .copied()
+        .filter(|p| p.protocol.is_cip())
+        .collect();
+    if targets.is_empty() {
+        println!("配置里没有 `协议 = cip` 的设备（第 7 个字段写 'cip' 或 'cip-np'）");
+        return Ok(());
+    }
+
+    let mut csv = String::new();
+    csv.push_str(CIP_CSV_HEADER);
+    csv.push('\n');
+    let mut rows = 0usize;
+
+    for plc in targets {
+        println!("== [{}] {} ({})", plc.name, plc.ip, plc.protocol.label());
+        if plc.protocol.is_cip_plc() {
+            // PLC 设备：标签由 PLC 自己暴露，直接浏览
+            match cip_task::browse(app::cip_config(plc)).await {
+                Ok(tags) => {
+                    println!("   共 {} 个数值/布尔标签", tags.len());
+                    for t in &tags {
+                        let dt = s7gw_cip::types::dtype_of(t.type_code)
+                            .map(|d| d.as_str())
+                            .unwrap_or("?");
+                        if !args.quiet {
+                            println!(
+                                "   {:<44} {:<8} 元素 {}",
+                                t.name,
+                                t.type_name(),
+                                t.elements()
+                            );
+                        } else {
+                            println!("{}", t.name);
+                        }
+                        // 数组按 `--elements` 生成多行（0 = 只生成首元素）
+                        let n = if args.elements == 0 {
+                            1
+                        } else {
+                            t.elements().min(args.elements)
+                        };
+                        for i in 0..n {
+                            csv.push_str(&format!(
+                                "{name},{dt},{i},0,读写,,,{name},\n",
+                                name = t.name,
+                                dt = dt,
+                                i = i
+                            ));
+                            rows += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("   浏览失败: {e}");
+                    println!("   （非 PLC 设备没有标签表，请在点表里直接写预置标签名）");
+                }
+            }
+        } else {
+            // 非 PLC 设备：没有标签表，只能按全局预置标签写点表
+            println!("   非 PLC 设备：不提供标签浏览。请在点表里写预置标签名，");
+            println!("   或者第 9 列写对象寻址（如 0x04/0x64/0x03）用 Get/Set Attribute Single 访问。");
+        }
+    }
+
+    if let Some(out) = &args.out {
+        // 带 BOM：现场多用 Excel 打开，UTF-8 无 BOM 会显示乱码
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(csv.as_bytes());
+        std::fs::write(out, bytes)?;
+        println!();
+        println!("点表骨架已写出: {}（{} 行）", out.display(), rows);
+        println!("提示：改完「权限」「IEC104地址」「数据库表名」三列就能直接给 serve 用");
+    }
+    Ok(())
 }
 
 // =====================================================================
@@ -393,20 +500,66 @@ fn cmd_check(cfg: &AppConfig, args: CheckArgs) -> Res<()> {
 
     let mut total_bytes = 0u32;
     let mut total_points = 0usize;
+    // v0.10.0：CIP 设备没有"字节块"概念，单独统计标签读取条数
+    let mut total_cip_reqs = 0usize;
+    // v0.11.0：MC 按"软元件字区间"合并，单独统计批量读条数与字数
+    let mut total_mc_blocks = 0usize;
+    let mut total_mc_words = 0u32;
     for lp in &loaded {
         let t = &lp.table;
         println!(
-            "[{}] {}  机架/卡槽={}/{}  ModbusID={}",
-            t.plc_name, lp.cfg.ip, lp.cfg.rack, lp.cfg.slot, lp.cfg.mb_id
+            "[{}] {}  协议={}  机架/卡槽={}/{}  ModbusID={}",
+            t.plc_name,
+            lp.cfg.ip,
+            lp.cfg.protocol.label(),
+            lp.cfg.rack,
+            lp.cfg.slot,
+            lp.cfg.mb_id
         );
         println!("  点位表: {}", t.source.display());
-        println!(
-            "  点位 {} 个，读取块 {} 个，单轮字节 {}，Modbus 寄存器 {}",
-            t.len(),
-            t.blocks.len(),
-            t.total_bytes(),
-            t.mb_reg_count()
-        );
+        if lp.cfg.protocol.is_mc() {
+            // v0.11.0：MC 的「读取块大小」单位是**字**（1 字 = 2 字节 = 位软元件 16 点）
+            let max_words = cfg
+                .get("读取块大小")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let blocks = s7gw_mc::plan_reads(&t.points, max_words);
+            let words: u32 = blocks.iter().map(|b| b.count).sum();
+            println!("  点位 {} 个，批量读 {} 条（合计 {} 字）", t.len(), blocks.len(), words);
+            // v0.11.1：把字节序列出来，现场核对"显示不对"时先看这一行
+            println!("  字节序: {}", app::mc_order(cfg).label());
+            total_mc_blocks += blocks.len();
+            total_mc_words += words;
+            for b in blocks.iter().take(20) {
+                println!("    {}", b.label());
+            }
+            if blocks.len() > 20 {
+                println!("    …（共 {} 条）", blocks.len());
+            }
+        } else if lp.cfg.protocol.is_cip() {
+            let plans = s7gw_cip::plan_reads(
+                &t.points,
+                cfg.get("读取块大小")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(0),
+            );
+            println!("  点位 {} 个，标签读取 {} 条", t.len(), plans.len());
+            total_cip_reqs += plans.len();
+            for p in plans.iter().take(20) {
+                println!("    {}", p.label());
+            }
+            if plans.len() > 20 {
+                println!("    …（共 {} 条）", plans.len());
+            }
+        } else {
+            println!(
+                "  点位 {} 个，读取块 {} 个，单轮字节 {}，Modbus 寄存器 {}",
+                t.len(),
+                t.blocks.len(),
+                t.total_bytes(),
+                t.mb_reg_count()
+            );
+        }
         for b in &t.blocks {
             // 按最保守 PDU=240 估算分片数，真实值连接后由 PLC 协商决定
             let per_req = 240usize.saturating_sub(32);
@@ -432,10 +585,25 @@ fn cmd_check(cfg: &AppConfig, args: CheckArgs) -> Res<()> {
         total_bytes += t.total_bytes();
         total_points += t.len();
     }
-    println!(
-        "合计: {} 个点位，单轮读取 {} 字节（未压缩）",
-        total_points, total_bytes
-    );
+    // 合计行按实际构成打印：CIP 只讲"标签读取几条"、MC 只讲"批量读几条/多少字"，
+    // 避免出现"单轮读取 0 字节"的误导（这两种协议都没有 S7 那种字节块）
+    let mut parts: Vec<String> = Vec::new();
+    if total_bytes > 0 {
+        parts.push(format!("S7 单轮读取 {total_bytes} 字节（未压缩）"));
+    }
+    if total_cip_reqs > 0 {
+        parts.push(format!("CIP 标签读取 {total_cip_reqs} 条"));
+    }
+    if total_mc_blocks > 0 {
+        parts.push(format!(
+            "MC 批量读 {total_mc_blocks} 条（{total_mc_words} 字）"
+        ));
+    }
+    if parts.is_empty() {
+        println!("合计: {total_points} 个点位（无读取项）");
+    } else {
+        println!("合计: {} 个点位，{}", total_points, parts.join("，"));
+    }
     Ok(())
 }
 
@@ -963,6 +1131,11 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
     // 重连间隔：PLC 掉线后不要每 1 秒狂敲一次（会把小型 PLC 的连接资源占满，
     // 现场表现是"网关一开，触摸屏就连不上了"）。默认 10 秒。
     let retry = Duration::from_secs_f64(secs_key(cfg, "重连间隔", 10.0, 1.0));
+    // v0.10.0：`读取块大小` 对 CIP 复用为"单次最多读几个数组元素"（0 = 不限）
+    let block_limit = cfg
+        .get("读取块大小")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0);
 
     // ---- 1) 装配运行态：每台 PLC 一条写队列 + 一份共享状态 ----
     let mut jobs = Vec::with_capacity(loaded.len());
@@ -981,6 +1154,24 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
     for st in gw.plcs() {
         let map = st.mb_map();
         let t = st.table();
+        // CIP 设备没有"字节块"概念：按标签条数与读取计划条数报，别打出"读取块 0 个"
+        if t.points.iter().any(|p| p.cip.is_some()) {
+            let plans = s7gw_cip::plan_reads(&t.points, cfg.get("读取块大小")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0));
+            info!(
+                target: "detail",
+                "[{}] 协议 CIP，点位 {} 个，标签读取 {} 条 → 保持寄存器 {}（线圈 {}），Modbus ID {}，来源 {}",
+                st.name(),
+                t.len(),
+                plans.len(),
+                map.reg_count,
+                map.coil_count,
+                st.mb_id(),
+                t.source.file_name().and_then(|s| s.to_str()).unwrap_or("-")
+            );
+            continue;
+        }
         info!(
             target: "detail",
             "[{}] 点位 {} 个，读取块 {} 个，单轮 {} 字节 → 保持寄存器 {}（线圈 {}），Modbus ID {}，来源 {}",
@@ -1022,7 +1213,7 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
         }
     }
 
-    // ---- 3) 每台 PLC：一个采集任务 + 一个写任务 ----
+    // ---- 3) 每台设备：一个采集任务 + 一个写任务（按协议分派，v0.10.0 起支持 CIP） ----
     let (stop_tx, stop_rx) = watch::channel(false);
     for (plc_cfg, table, rx, state) in jobs {
         // 采集任务只管发，消费任务把快照换进共享状态
@@ -1034,16 +1225,78 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
             }
         });
 
-        let s7cfg = app::s7_config(&plc_cfg, trace);
         let name = plc_cfg.name.clone();
+        if plc_cfg.protocol.is_mc() {
+            // MC：一条连接串行批量读写，读取按"软元件 + 连续编号"合并（v0.11.0）
+            let mc_port = cfg
+                .get("MC端口")
+                .and_then(|v| v.trim().parse::<u16>().ok());
+            let mc_order = app::mc_order(&cfg);
+            let mccfg = app::mc_config(&plc_cfg, mc_port, mc_order);
+            let table_for_poll = Arc::clone(&table);
+            let stop = stop_rx.clone();
+            let poll_name = name.clone();
+            tokio::spawn(async move {
+                mc_task::poller(
+                    poll_name,
+                    table_for_poll,
+                    mccfg,
+                    block_limit,
+                    freq,
+                    retry,
+                    ctx,
+                    stop,
+                    false,
+                )
+                .await;
+            });
+
+            let mccfg = app::mc_config(&plc_cfg, mc_port, mc_order);
+            let stop = stop_rx.clone();
+            tokio::spawn(async move {
+                mc_task::writer_loop(name, table, mccfg, rx, state, stop).await;
+            });
+            continue;
+        }
+
+        if plc_cfg.protocol.is_cip() {
+            // CIP：一条连接串行读写标签，读取按"标签 + 元素区间"合并
+            let cipcfg = app::cip_config(&plc_cfg);
+            let table_for_poll = Arc::clone(&table);
+            let stop = stop_rx.clone();
+            tokio::spawn(async move {
+                cip_task::poller(
+                    name,
+                    table_for_poll,
+                    cipcfg,
+                    block_limit,
+                    freq,
+                    retry,
+                    ctx,
+                    stop,
+                    false,
+                )
+                .await;
+            });
+
+            let cipcfg = app::cip_config(&plc_cfg);
+            let name = plc_cfg.name.clone();
+            let stop = stop_rx.clone();
+            tokio::spawn(async move {
+                cip_task::writer_loop(name, table, cipcfg, rx, state, stop).await;
+            });
+            continue;
+        }
+
+        let s7cfg = app::s7_config(&plc_cfg, trace);
+        let name_for_poll = name.clone();
         let table_for_poll = Arc::clone(&table);
         let stop = stop_rx.clone();
         tokio::spawn(async move {
-            poller(name, table_for_poll, s7cfg, freq, retry, ctx, stop, false).await;
+            poller(name_for_poll, table_for_poll, s7cfg, freq, retry, ctx, stop, false).await;
         });
 
         let s7cfg = app::s7_config(&plc_cfg, trace);
-        let name = plc_cfg.name.clone();
         let stop = stop_rx.clone();
         tokio::spawn(async move {
             writer_loop(name, table, s7cfg, rx, state, stop).await;
@@ -1861,7 +2114,7 @@ fn cmd_service(cli: &Cli, args: &ServiceArgs) -> Res<()> {
     };
     let unit = format!(
         "[Unit]\n\
-         Description=s7gw 西门子 S7 协议转换网关\n\
+         Description=s7gw 工业协议转换网关\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
          \n\
@@ -2030,7 +2283,7 @@ where
 /// 写请求最大滞留时间：超过就不下发了
 ///
 /// 取 30 秒：够等一次 PLC 重连（默认 10 秒），又远小于"人已经走开"的时间尺度。
-const WRITE_STALE: Duration = Duration::from_secs(30);
+pub(crate) const WRITE_STALE: Duration = Duration::from_secs(30);
 
 async fn writer_loop(
     name: String,
@@ -2091,7 +2344,7 @@ async fn writer_loop(
                 //   设备 192.168.2.10 ｜ 区域 DB1 ｜ 偏移 6 ｜ 位 - ｜ 类型 int ｜ 值 4321
                 info!(
                     target: "write",
-                    "[{name}] {point} ｜设备 {ip} ｜区域 {area} ｜偏移 {offset} ｜位 {bit} ｜类型 {dtype} ｜值 {value}",
+                    "[{name}] {point} ｜协议 s7 ｜设备 {ip} ｜区域 {area} ｜偏移 {offset} ｜位 {bit} ｜类型 {dtype} ｜值 {value}",
                     point = point.name,
                     ip = client.config().ip,
                     area = point.addr.area.label(),
@@ -2112,7 +2365,7 @@ async fn writer_loop(
                 );
                 info!(
                     target: "write",
-                    "[{name}] {point} 写入失败 ｜设备 {ip} ｜区域 {area} ｜偏移 {offset} ｜位 {bit} ｜类型 {dtype} ｜原因 {e}",
+                    "[{name}] {point} 写入失败 ｜协议 s7 ｜设备 {ip} ｜区域 {area} ｜偏移 {offset} ｜位 {bit} ｜类型 {dtype} ｜原因 {e}",
                     point = point.name,
                     ip = client.config().ip,
                     area = point.addr.area.label(),

@@ -31,10 +31,11 @@
 //! 操作台按"最后心跳距今多久"判断在线，不依赖 broker 的遗嘱机制（NanoMQ/EMQX 对遗嘱的
 //! 支持没问题，但"卡住的连接"常常不会触发遗嘱，心跳超时反而更真实）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde_json::{json, Value};
@@ -49,6 +50,13 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// 最多记住多少台设备的心跳（防止狂发不同 device id 把表撑爆）
 const MAX_DEVICES: usize = 512;
+
+/// 被手工删掉的设备 ID 落盘文件名（v0.10.4）
+///
+/// 心跳是 **retained** 报文：操作台一重连，broker 就把所有历史心跳补发一遍，
+/// 于是"删掉的报废设备"重启后又冒出来、再等一分钟变离线。
+/// 只删内存没用，必须把"这台我不要了"落到磁盘上。
+const IGNORE_FILE: &str = "remote_ignored.json";
 
 /// 取锁：中毒也继续用内部数据
 ///
@@ -73,8 +81,16 @@ struct Inner {
     /// 存目标设备是为了校验"这条应答到底是谁回的"：MQTT 上任何有发布权限的客户端
     /// 都能往 `<前缀>/<任意设备>/resp` 发报文，只认目标设备的回话才不会被伪造应答带偏。
     pending: Mutex<HashMap<String, (String, oneshot::Sender<Value>)>>,
-    /// 各设备最近一次心跳
-    devices: Mutex<HashMap<String, (Instant, Value)>>,
+    /// 各设备最近一次心跳（**Unix 秒**，不是 Instant，见 `devices()`）
+    ///
+    /// v0.10.4 从 `Instant` 改成 Unix 秒：retained 心跳是"几分钟前甚至几天前"的，
+    /// 只有绝对时间才能把它算成"离线"，用 Instant 只能记成"刚刚"，于是重启后
+    /// 一堆早就关掉的设备全显示在线。
+    devices: Mutex<HashMap<String, (u64, Value)>>,
+    /// 被手工删掉的设备 ID（落盘，见 [`IGNORE_FILE`]）
+    ignored: Mutex<HashSet<String>>,
+    /// 上面那个文件的位置（程序目录）
+    ignore_path: PathBuf,
     /// 请求 id 自增
     seq: AtomicU64,
     /// 发送端（连接建立后填入）
@@ -88,12 +104,23 @@ pub struct RemoteHub(Arc<Inner>);
 impl RemoteHub {
     /// 按 MQTT 配置建一个句柄（不连接，`start()` 才连）
     pub fn new(cfg: &MqttConfig) -> Self {
+        let ignore_path = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(IGNORE_FILE);
+        // 落盘的"已删除设备"名单：读不出来就当空的（文件损坏也不该让远程页起不来）
+        let ignored: HashSet<String> = std::fs::read_to_string(&ignore_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
         Self(Arc::new(Inner {
             base: cfg.sub_topic.clone(),
             self_id: cfg.device_id.clone(),
             max_packet: cfg.max_packet,
             pending: Mutex::new(HashMap::new()),
             devices: Mutex::new(HashMap::new()),
+            ignored: Mutex::new(ignored),
+            ignore_path,
             seq: AtomicU64::new(1),
             client: Mutex::new(None),
         }))
@@ -146,7 +173,7 @@ impl RemoteHub {
                             if !subbed {
                                 continue;
                             }
-                            handle_publish(&inner, &p.topic, &p.payload);
+                            handle_publish(&inner, &p.topic, &p.payload, p.retain);
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -173,14 +200,17 @@ impl RemoteHub {
     /// 当前已知设备（含在线判断与"心跳多少秒前"）
     pub fn devices(&self) -> Vec<Value> {
         let map = lock(&self.0.devices);
+        let now = now_secs();
         let mut out: Vec<Value> = map
             .iter()
             .map(|(id, (at, payload))| {
-                let ago = at.elapsed().as_secs();
+                // v0.10.4：`at` 是 Unix 秒。retained 心跳带的是**设备当时**的时间戳，
+                // 于是重启后老设备的 ago 是真实值（比如 86400），自然显示离线。
+                let ago = now.saturating_sub(*at);
                 let mut v = payload.clone();
                 v["id"] = json!(id);
                 v["ago"] = json!(ago);
-                v["online"] = json!(at.elapsed() < OFFLINE_AFTER);
+                v["online"] = json!(ago < OFFLINE_AFTER.as_secs());
                 v["self"] = json!(*id == self.0.self_id);
                 v
             })
@@ -196,17 +226,21 @@ impl RemoteHub {
         out
     }
 
-    /// 把一台**已离线**的设备从本地列表里删掉（v0.7.9）
+    /// 把一台**已离线**的设备从本地列表里删掉（v0.7.9，v0.10.4 起落盘）
     ///
     /// ## 为什么要限定"离线"
     ///
     /// 在线的设备下一秒心跳就会把它加回来，删了等于没删——与其让用户困惑
     /// "为什么删不掉"，不如直接拒绝并说明原因。
     ///
-    /// ## 只删本地，不动 broker
+    /// ## 为什么要落盘（v0.10.4）
     ///
-    /// 心跳是 retained 报文，真正的"清除"要在 broker 上做（或者对端换 ID）。
-    /// 这里只让操作台界面干净：报废设备、重复 ID 的旧记录不再一直挂着。
+    /// 心跳是 **retained** 报文：操作台每次重连（包括整个程序重启），broker 都会把
+    /// 所有历史心跳补发一遍。只删内存的话，报废设备会在重启后重新出现在列表里、
+    /// 等一分钟再变离线——现场看到的就是"删了又回来"。
+    /// 所以这里把 ID 记进 `remote_ignored.json`，收到 retained 心跳时直接忽略；
+    /// 但那台设备**真的又活过来**（发了非 retained 的实时心跳）时会自动解除忽略，
+    /// 不会出现"设备换了网重新上线却永远看不到"的情况。
     pub fn forget(&self, id: &str) -> Result<(), String> {
         let id = sanitize_id(id);
         if id.is_empty() {
@@ -216,14 +250,21 @@ impl RemoteHub {
         let Some((at, _)) = map.get(&id) else {
             return Err(format!("列表里没有设备 {id}（可能已经被删了）"));
         };
-        if at.elapsed() < OFFLINE_AFTER {
+        if now_secs().saturating_sub(*at) < OFFLINE_AFTER.as_secs() {
             return Err(format!(
                 "{} 现在还在线（{} 秒前的心跳），删了它马上就会重新出现；等它离线后再删",
                 id,
-                at.elapsed().as_secs()
+                now_secs().saturating_sub(*at)
             ));
         }
         map.remove(&id);
+        drop(map);
+        // 记进忽略名单并立刻落盘：重启后 retained 心跳不会再把它带回来
+        {
+            let mut ig = lock(&self.0.ignored);
+            ig.insert(id.clone());
+            save_ignored(&self.0.ignore_path, &ig);
+        }
         Ok(())
     }
 
@@ -311,10 +352,13 @@ impl RemoteHub {
                                 .unwrap_or_default();
                             if p.get("admin").and_then(|v| v.as_bool()) == Some(false) {
                                 format!("对端在线{ver}，但它的 `远程管理使能 = 0`：只能被看到在线，不能看配置/传文件。去对端配置页打开这个开关再重启。")
-                            } else if at.elapsed() >= OFFLINE_AFTER {
+                            } else if {
+                                // v0.10.4：`at` 改成了 Unix 秒，这里也要跟着算差值
+                                now_secs().saturating_sub(*at) >= OFFLINE_AFTER.as_secs()
+                            } {
                                 format!(
                                     "对端心跳已过期 {} 秒{ver}，像是掉线了",
-                                    at.elapsed().as_secs()
+                                    now_secs().saturating_sub(*at)
                                 )
                             } else {
                                 format!("对端在线{ver}且在跑远程管理：多半是密码不一致；若密码正确，多半是对端版本旧（v0.7.5 起 `ls` 才分页，旧版根目录条目多会被 broker 限包挡掉）。")
@@ -332,7 +376,11 @@ impl RemoteHub {
 }
 
 /// 处理一条从 broker 来的报文（应答或心跳）
-fn handle_publish(inner: &Arc<Inner>, topic: &str, payload: &[u8]) {
+///
+/// `retain` 是 MQTT 报文自带的保留标志（v0.10.4 起传入）：
+/// 操作台刚连上时 broker 会把 `state` 主题上的最后一条 retained 报文补发一遍，
+/// 那**不是**"设备刚刚心跳"，只是它最后一次留下的字条。
+fn handle_publish(inner: &Arc<Inner>, topic: &str, payload: &[u8], retain: bool) {
     let Some(rest) = topic.strip_prefix(inner.base.as_str()) else {
         return;
     };
@@ -367,6 +415,32 @@ fn handle_publish(inner: &Arc<Inner>, topic: &str, payload: &[u8]) {
         }
         "state" => {
             let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+            // v0.10.4：IGNORE_LIST 里的设备，只在"它真的又发了实时心跳"时复活
+            {
+                let mut ig = lock(&inner.ignored);
+                if ig.contains(&device) {
+                    if retain {
+                        // broker 补发的历史心跳（设备早就关了）：不复活、也不显示
+                        debug!("远程设备 {device} 在忽略名单里，跳过 retained 心跳");
+                        return;
+                    }
+                    // 非 retained = 这台设备此刻真的在发心跳（换网/重启后回来了）→ 解除忽略
+                    ig.remove(&device);
+                    save_ignored(&inner.ignore_path, &ig);
+                    info!("远程设备 {device} 重新上线，已从忽略名单移除");
+                }
+            }
+            // 心跳时间：非 retained 就是"现在"；retained 用报文里的 `ts`，
+            // 这样重启后历史心跳显示的是真实的"多久以前"，而不是"刚刚"
+            let at = if retain {
+                v.get("ts")
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_ts)
+                    // 连时间戳都没有的 retained 心跳：保守当成"早就过期"，不假装在线
+                    .unwrap_or_else(|| now_secs().saturating_sub(OFFLINE_AFTER.as_secs() + 1))
+            } else {
+                now_secs()
+            };
             let mut map = lock(&inner.devices);
             // 上限保护：能发心跳的客户端可以随意起新 device id，表不能无限长
             if map.len() >= MAX_DEVICES && !map.contains_key(&device) {
@@ -381,9 +455,44 @@ fn handle_publish(inner: &Arc<Inner>, topic: &str, payload: &[u8]) {
                     None => return,
                 }
             }
-            map.insert(device, (Instant::now(), v));
+            map.insert(device, (at, v));
         }
         _ => {}
+    }
+}
+
+/// 当前 Unix 秒（心跳时效判断用；时钟回拨按 0 处理，不会 panic）
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 解析心跳里的 `ts`（`2026-12-21 20:36:14`，本地时间）成 Unix 秒
+///
+/// 用本地时区解析：心跳是网关自己写的本地时间，操作台和网关在现场通常是同一个时区。
+/// 解析失败返回 `None`，调用方会按"早就过期"处理（宁可显示离线，也不要假装在线）。
+fn parse_ts(s: &str) -> Option<u64> {
+    chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|t| t.and_local_timezone(chrono::Local).single())
+        .map(|t| t.timestamp().max(0) as u64)
+}
+
+/// 把忽略名单写回磁盘（失败只记日志：写不进去最坏是重启后设备又出现，不影响功能）
+fn save_ignored(path: &std::path::Path, set: &HashSet<String>) {
+    let mut v: Vec<&String> = set.iter().collect();
+    v.sort();
+    let text = match serde_json::to_string_pretty(&v) {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("远程设备忽略名单序列化失败: {e}");
+            return;
+        }
+    };
+    if let Err(e) = std::fs::write(path, text) {
+        warn!("远程设备忽略名单写入 {} 失败: {e}", path.display());
     }
 }
 

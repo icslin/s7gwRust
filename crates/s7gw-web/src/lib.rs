@@ -198,6 +198,8 @@ fn r_admin(prefix: &str) -> Router<AppState> {
         .route(&route("/api/dbs"), get(api_dbs))
         .route(&route("/api/tables"), get(api_tables))
         .route(&route("/api/history"), get(api_history))
+        // v0.10.4：离开历史页 / 退出登录时回收查询连接（合并 WAL、删 -shm）
+        .route(&route("/api/history/close"), get(api_history_close))
         .route(&route("/api/chart"), get(api_chart))
         .route(&route("/api/export.csv"), get(api_export));
 
@@ -452,6 +454,11 @@ async fn api_login(State(st): State<AppState>, body: Bytes) -> Response {
 async fn page_logout(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
     let token = auth::cookie_token(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     st.ctx.auth.logout(&token);
+    // v0.10.4：退出登录时顺手回收历史查询留下的连接（合并 WAL、删 -shm）。
+    // 正在归档的库会被 close_idle 跳过，不会打断采集。
+    if let Some(a) = st.ctx.archiver.as_ref() {
+        let _ = a.close_idle();
+    }
     (
         [(header::SET_COOKIE, auth::clear_cookie())],
         Redirect::temporary(&format!("{}/login", st.ctx.prefix)),
@@ -988,6 +995,13 @@ async fn api_config_post(State(st): State<AppState>, body: Bytes) -> impl IntoRe
                 csv,
                 rack: num("rack"),
                 slot: num("slot"),
+                // v0.10.0：南向协议。空 = s7（写回时不多出第 7 个字段，老配置格式不变）
+                protocol: item
+                    .get("protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
                 enabled,
             });
         }
@@ -1274,6 +1288,18 @@ async fn api_tables(
         .map(|d| d.tables)
         .unwrap_or_default();
     Json(json!({ "tables": tables })).into_response()
+}
+
+/// 离开历史页 / 退出登录时回收查询用的库连接（v0.10.4）
+///
+/// 前端在 `pagehide`（关页、切页、刷新）和点"退出"时各调一次。
+/// 返回 `closed` = 收尾了几个空闲库；正在归档的库会被跳过，不影响采集。
+async fn api_history_close(State(st): State<AppState>) -> Response {
+    let Ok(arch) = archiver(&st) else {
+        return Json(json!({ "ok": false, "error": "历史归档不可用" })).into_response();
+    };
+    let n = arch.close_idle();
+    Json(json!({ "ok": true, "closed": n })).into_response()
 }
 
 async fn api_history(

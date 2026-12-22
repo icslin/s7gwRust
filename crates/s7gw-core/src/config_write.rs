@@ -34,6 +34,10 @@ pub struct PlcRow {
     pub rack: u8,
     /// 卡槽号
     pub slot: u8,
+    /// 南向协议（v0.10.0）：空 = `s7`（写回时**不输出**第 7 个字段，保持老配置格式不变），
+    /// 其它取 `cip`（CIP PLC）/ `cip-np`（CIP 非 PLC 设备）
+    #[serde(default)]
+    pub protocol: String,
     /// 是否启用：`false` 时该行在 config.ini 里被 `#` 注释掉（Python 列表里注释掉一个元组是合法语法）
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -46,11 +50,22 @@ fn default_enabled() -> bool {
 
 impl PlcRow {
     /// 渲染成 Python 元组字面量（与原版 `cfg_read()` 的格式一致）
+    ///
+    /// 只有 CIP 设备才输出第 7 个字段：S7 配置保持 6 字段原样，
+    /// 免得现场把 config.ini 拿给老版本 Python 版程序也能照常跑。
     pub fn to_tuple(&self) -> String {
-        format!(
-            "('{}',{},'{}','{}',{},{}),",
-            self.ip, self.mb_id, self.name, self.csv, self.rack, self.slot
-        )
+        let proto = self.protocol.trim();
+        if proto.is_empty() || proto.eq_ignore_ascii_case("s7") {
+            format!(
+                "('{}',{},'{}','{}',{},{}),",
+                self.ip, self.mb_id, self.name, self.csv, self.rack, self.slot
+            )
+        } else {
+            format!(
+                "('{}',{},'{}','{}',{},{},'{}'),",
+                self.ip, self.mb_id, self.name, self.csv, self.rack, self.slot, proto
+            )
+        }
     }
 }
 
@@ -272,8 +287,8 @@ mbtcp使能 = 1
     #[test]
     fn plc_list_replaced_in_place() {
         let rows = vec![
-            PlcRow { ip: "10.0.0.2".into(), mb_id: 1, name: "A".into(), csv: "a.csv".into(), rack: 0, slot: 0, enabled: true },
-            PlcRow { ip: "10.0.0.3".into(), mb_id: 2, name: "B".into(), csv: "b.csv".into(), rack: 0, slot: 1, enabled: true },
+            PlcRow { ip: "10.0.0.2".into(), mb_id: 1, name: "A".into(), csv: "a.csv".into(), rack: 0, slot: 0, protocol: String::new(), enabled: true },
+            PlcRow { ip: "10.0.0.3".into(), mb_id: 2, name: "B".into(), csv: "b.csv".into(), rack: 0, slot: 1, protocol: String::new(), enabled: true },
         ];
         let out = set_plc_list(SAMPLE, &rows);
         assert!(out.contains("('10.0.0.2',1,'A','a.csv',0,0),"));
@@ -289,8 +304,8 @@ mbtcp使能 = 1
     #[test]
     fn disabled_plc_is_commented_and_recoverable() {
         let rows = vec![
-            PlcRow { ip: "10.0.0.2".into(), mb_id: 1, name: "A".into(), csv: "a.csv".into(), rack: 0, slot: 0, enabled: true },
-            PlcRow { ip: "10.0.0.3".into(), mb_id: 2, name: "B".into(), csv: "b.csv".into(), rack: 0, slot: 1, enabled: false },
+            PlcRow { ip: "10.0.0.2".into(), mb_id: 1, name: "A".into(), csv: "a.csv".into(), rack: 0, slot: 0, protocol: String::new(), enabled: true },
+            PlcRow { ip: "10.0.0.3".into(), mb_id: 2, name: "B".into(), csv: "b.csv".into(), rack: 0, slot: 1, protocol: String::new(), enabled: false },
         ];
         let out = set_plc_list(SAMPLE, &rows);
         assert!(out.contains("        ('10.0.0.2',1,'A','a.csv',0,0),"));
@@ -312,7 +327,7 @@ mbtcp使能 = 1
 
     #[test]
     fn roundtrip_through_parse() {
-        let rows = vec![PlcRow { ip: "127.0.0.1".into(), mb_id: 1, name: "SR21".into(), csv: "ztest.csv".into(), rack: 0, slot: 0, enabled: true }];
+        let rows = vec![PlcRow { ip: "127.0.0.1".into(), mb_id: 1, name: "SR21".into(), csv: "ztest.csv".into(), rack: 0, slot: 0, protocol: String::new(), enabled: true }];
         let text = set_plc_list(SAMPLE, &rows);
         let dir = std::env::temp_dir().join("s7gw_cfg_write_test");
         std::fs::create_dir_all(&dir).unwrap();

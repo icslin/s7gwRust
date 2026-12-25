@@ -51,6 +51,6 @@ mod version_tests {
     #[test]
     fn crate_version_matches_workspace() {
         // 防止 crate 版本号忘了跟 workspace 一起升
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.11.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.11.3");
     }
 }

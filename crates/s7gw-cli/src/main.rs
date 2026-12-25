@@ -213,7 +213,7 @@ fn main() {
         .join("logs");
     // 日志开关要在初始化订阅器之前就知道，所以先轻量读一次配置：
     // 读不到（文件还没建 / 格式坏）就按默认值走，不能因为日志配置把程序卡住
-    let early = s7gw_core::load_config(&cli.config).ok();
+    let early = s7gw_core::load_config_no_plc(&cli.config).ok();
     let write_log = early
         .as_ref()
         .map(|c| c.get("写入日志使能").map(|v| v.trim() != "0").unwrap_or(true))
@@ -354,17 +354,24 @@ fn run(cli: Cli) -> Res<()> {
         _ => {}
     }
 
-    // 远程管理台允许 `控制器参数 = [ ]`（那台机器通常不接 PLC）；网关形态仍要求至少一台
-    let cfg = if matches!(&cli.cmd, Some(Cmd::Remote(_))) {
-        s7gw_core::load_config_no_plc(&cli.config)?
-    } else {
-        s7gw_core::load_config(&cli.config)?
-    };
+    // 远程管理台允许 `控制器参数 = [ ]`（那台机器通常不接 PLC）；
+    // v0.11.3 起网关形态（serve）也允许空列表：新机到手先起管理页面、在 Web 上新增第一台。
+    // 空列表时下面会跳过所有转发服务，并在控制台/欢迎页提示去配置。
+    let mut cfg = s7gw_core::load_config_no_plc(&cli.config)?;
+    // 设备ID 留空/`default` → 生成 `<主机名>-<随机6位>` 并写回 config.ini 固定（v0.11.3）
+    app::ensure_device_id(&mut cfg);
     info!(
         "配置已加载: {} 台 PLC, 读取频率 {} 秒",
         cfg.plcs.len(),
         cfg.read_freq
     );
+    // 空列表不是错误，但必须一眼看出来"现在什么都没在转发"，否则现场会以为配好了
+    if cfg.plcs.is_empty() {
+        warn!(
+            "未配置 PLC：本次只启动管理页面，不启用 Modbus / IEC104 / MQTT 数据转发；\
+             请打开管理页面 → 参数配置 → 新增一台（含点位表），保存后程序自动重启并开始转发"
+        );
+    }
     // 程序目录（基准目录）：点位表、logs、sqlite_data、远程管理根目录都按它解析。
     // 现场排查"读不到根目录"第一眼看这一行就够了——它必须是绝对路径。
     info!("程序目录 {}", cfg.base_dir.display());
@@ -1474,6 +1481,13 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
                 cfg_path,
                 move |cfg, shut| match s7gw_mqtt::MqttConfig::from_app(cfg, &env) {
                     Ok(Some(mq)) => {
+                        // v0.11.3：0 台 PLC 时不启用数据转发（没有点位可发）；
+                        // 但远程管理 / 远程操作台是"配置这台机器"的入口，保留——
+                        // 新机到手经常只能远程下发配置，砍掉就自断了后路。
+                        if cfg.plcs.is_empty() && mq.admin.is_none() && !flag(cfg, "远程操作台使能") {
+                            warn!("MQTT    未配置 PLC，跳过数据上报（要远程配置请打开 `远程管理使能`）");
+                            return None;
+                        }
                         info!(
                             "MQTT    {}:{}  客户端 {}  发布 {}  订阅 {}  间隔 {} 秒{}",
                             mq.host,
@@ -1536,6 +1550,12 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
                     if !flag(cfg, "mbtcp使能") {
                         return None;
                     }
+                    // v0.11.3：0 台 PLC 时不上位机转发，端口都不监听——
+                    // 让上位机"连不上"比"连上但每个点都回异常码"清楚得多
+                    if cfg.plcs.is_empty() {
+                        warn!("Modbus  未配置 PLC，不启用 Modbus TCP 从站（配置好后重启自动开始）");
+                        return None;
+                    }
                     let bind = text_key(cfg, "mbtcp地址", "0.0.0.0");
                     let port: u16 = cfg
                         .get("mbtcp端口")
@@ -1573,6 +1593,11 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
                 cfg_path,
                 move |cfg, shut| match s7gw_iec104::Iec104Config::from_app(cfg) {
                     Ok(Some(iec)) => {
+                        // v0.11.3：0 台 PLC 时不上送，端口不监听（同上位机侧的取舍一致）
+                        if cfg.plcs.is_empty() {
+                            warn!("IEC104  未配置 PLC，不启用 IEC104 从站（配置好后重启自动开始）");
+                            return None;
+                        }
                         info!(
                             "IEC104  {}:{}  公共地址 {}  遥控按下发类型自动收窄",
                             iec.bind, iec.port, iec.coa
@@ -2231,7 +2256,10 @@ where
     Fut: std::future::Future<Output = std::result::Result<(), String>> + Send + 'static,
 {
     loop {
-        let cfg = match s7gw_core::load_config(&cfg_path) {
+        // v0.11.3：用宽松版读配置。`控制器参数 = [ ]` 是合法状态（0 台 PLC），
+        // 用严格版会当成"读配置失败"每 3 秒刷一条 warning；各服务内部再按
+        // `cfg.plcs.is_empty()` 自己决定不启动。
+        let cfg = match s7gw_core::load_config_no_plc(&cfg_path) {
             Ok(c) => c,
             Err(e) => {
                 // 配置文件正被编辑器写到一半也会走到这里，不算故障

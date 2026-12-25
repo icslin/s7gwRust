@@ -499,10 +499,10 @@ fn config(ctx: &AdminCtx, req: &Value) -> Result<Value, String> {
             });
             // 保存前后各读一份，把"到底改了什么、要不要重启"一并告诉调用方：
             // 远程运维最怕的是"点了保存、进程还没重启，以为生效了"
-            let before = s7gw_core::load_config(&ctx.config_path).ok();
+            let before = s7gw_core::load_config_no_plc(&ctx.config_path).ok();
             s7gw_core::save_config(&ctx.config_path, &scalars, plcs.as_deref())
                 .map_err(|e| format!("写配置失败: {e}"))?;
-            let after = s7gw_core::load_config(&ctx.config_path)
+            let after = s7gw_core::load_config_no_plc(&ctx.config_path)
                 .map_err(|e| format!("已写入但重新解析失败: {e}"))?;
             let d = match &before {
                 Some(b) => s7gw_core::diff_config(b, &after),

@@ -443,7 +443,13 @@ pub fn welcome(base: &str, remote_only: bool, console: bool) -> String {
 // 现在每 2 秒拉一次（这个接口只读内存快照，几十台 PLC 也很轻）。
 function drawSum(h){
   const ok=h.ok?'<span class="ok">全部在线</span>':'<span class="err">部分离线</span>';
+  // v0.11.3：允许 0 台 PLC。这时只开了管理页面，转发全部停用，
+  // 必须在这页说清楚"下一步去哪操作"，否则现场会以为网关没起来
+  const empty=h.total===0;
   document.getElementById('sum').innerHTML=
+    (empty?('<div class="err">当前 <b>0 台 PLC</b>：只启动了管理页面，Modbus / IEC104 / MQTT 数据转发均未启用。<br>'+
+      '请到 <a href="__BASE__/config"><b>参数配置</b></a> 点“新增一台”，填好 IP、点位表并保存，'+
+      '网关会自动重启，之后开始转发。</div><br>'):'')+
     'PLC 在线 '+h.online+' / '+h.total+' 台，状态 '+ok+
     ' <span class="mut">（更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})+'）</span><br>'+
     h.plcs.map(p=>'<span class="dot'+(p.online?' on':'')+'"></span>'+p.plc+
@@ -525,8 +531,8 @@ const CARDS=[
   f:[['mbtcp地址','监听地址','0.0.0.0 表示所有网卡'],['mbtcp端口','监听端口','默认 502']]},
  {t:'MQTT 上报', d:'按固定间隔把全量数据发布到 broker，并接收下发写入', e:'MQTT使能',
   f:[['地址','服务器地址',''],['端口','服务器端口','默认 1883'],['发布主题','发布主题',''],['订阅主题','订阅主题',''],
-     ['ID','客户端 ID','留空或填 default = 自动生成「设备ID-随机6位」。同机多实例必须各不相同，否则会互相踢下线'],
-     ['设备ID','设备 ID','按它分层出 <订阅主题>/<设备ID>/cmd、/resp、/state 三条子主题，也是远程台里显示的名字；留空 = 主机名'],
+     ['ID','客户端 ID','留空或填 default = 自动生成「s7gw-随机6位」。它是 MQTT 会话标识，同机多实例必须各不相同，否则会互相踢下线'],
+     ['设备ID','设备 ID','按它分层出 <订阅主题>/<设备ID>/cmd、/resp、/state 三条子主题，也是远程台里显示的名字；留空或填 default = 自动生成「主机名-随机6位」并写回配置文件'],
      ['上报间隔','上报间隔（秒）','0 = 只变化上报（有点位变化才发，只带变化的点）；>0 = 按该秒数定时发全量'],
      ['MQTT单包上限','单包上限（字节）','点表上千点时一帧可能 30KB+；默认 262144'],
      ['MQTT分片字节','分片字节（0=不分片）','broker 限包时填 8000 之类，超阈值的一帧自动切片'],
@@ -605,7 +611,7 @@ function renderPlcs(){
   // 注意：不能写成 .map(plcRow)——Array.map 会把 (元素, 下标) 传进去，
   // 而 plcRow 的签名是 (下标, 元素)，直接传就会把"元素"当成下标，字段全空。
   document.getElementById('plcs').innerHTML=(cfg.plcs||[]).map((p,i)=>plcRow(i,p)).join('')
-    || `<tr><td colspan="9" class="mut">还没有 PLC，点右上角"新增一台"</td></tr>`;
+    || `<tr><td colspan="9" class="mut">还没有 PLC（列表允许为空）：点右上角"新增一台"，填好 IP 和点位表后保存，网关会自动重启并开始转发</td></tr>`;
   // 停用的行整行淡化，一眼看出这台不采
   document.querySelectorAll('#plcs tr[data-i]').forEach(tr=>{
     const cb=tr.querySelector('input[data-p="enabled"]');

@@ -12,7 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 首发日期（M1 交付日）
 pub const FIRST_RELEASE: &str = "2026年12月17日";
 /// 更新日期：每次发版手改这一行（编译期拿不到构建日期，除非加 build.rs，不值得）
-pub const UPDATE_DATE: &str = "2026年12月22日";
+pub const UPDATE_DATE: &str = "2026年12月25日";
 
 /// 仓库地址 / 博客 / 邮箱 / 声明
 const REPO: &str = "https://gitee.com/icsteam/siemens-s7-convert";

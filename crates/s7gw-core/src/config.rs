@@ -367,10 +367,13 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<AppConfig> {
     load_with(path.as_ref(), false)
 }
 
-/// 允许 `控制器参数 = [ ]` 的宽松版（给 `s7gw remote` 远程管理台用）
+/// 允许 `控制器参数 = [ ]` 的宽松版（v0.11.3 起 `serve` 也用它）
 ///
-/// 远程管理台那台机器往往根本不接 PLC，配置里留个空列表是合理的；
-/// 网关形态（`serve`）仍然要求至少一台，免得"配置写错了却看起来在正常跑"。
+/// 允许空列表的理由：新机到手时现场还没有 PLC 台账，先起管理页面、在 Web 配置页
+/// 新增第一台设备是最顺的路径。空列表时 CLI 只开管理页面，不起 Modbus/IEC104/MQTT
+/// 上报（见 `main.rs` 的 `plcs.is_empty()` 分支），并在控制台/欢迎页提示去配置。
+///
+/// 严格版 [`load_config`] 仍然保留，给"必须至少一台"的场景（例如单元测试里的校验断言）。
 pub fn load_config_no_plc(path: impl AsRef<Path>) -> Result<AppConfig> {
     load_with(path.as_ref(), true)
 }

@@ -294,6 +294,43 @@ pub async fn apply_value(
     }
 }
 
+/// 设备ID 兜底（v0.11.3）：留空或填 `default` → `<主机名>-<随机6位>`，并写回 config.ini
+///
+/// 为什么必须固定下来：设备ID 是 MQTT 主题 `<订阅主题>/<设备ID>/cmd|resp|state` 的一段。
+/// 如果每次启动重新随机，远程操作台里这台设备就会"换名字"，而旧主题下还留着
+/// retained 的心跳（表现为一台永远在线、怎么都删不掉的幽灵设备）。
+/// 所以第一次生成后立刻落盘，之后每次启动读到的都是同一串。
+///
+/// 写回失败（配置文件只读 / 目录没权限）不致命：本次运行继续用内存里的值，
+/// 只提示一句"下次启动会变，建议手工填"——不能因为配置文件写不了就起不来。
+pub fn ensure_device_id(cfg: &mut AppConfig) {
+    let cur = cfg
+        .get("设备ID")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    if !cur.is_empty() && !cur.eq_ignore_ascii_case("default") {
+        return;
+    }
+    // 随机串在 s7gw-mqtt 里（同一套 sanitize 规则，避免主题里出现 / + # 空格）
+    let id = s7gw_mqtt::auto_device_id();
+    match s7gw_core::save_config(&cfg.path, &[("设备ID".to_string(), id.clone())], None) {
+        Ok(()) => {
+            tracing::info!("设备ID 未配置，已生成并写回 config.ini：{id}（主题里就用这个名字）");
+        }
+        Err(e) => {
+            tracing::warn!(
+                "设备ID 未配置，本次使用 {id}，但写回 config.ini 失败（{e}）；\
+                 下次启动会换成新的，建议在 config.ini 里手工填死 `设备ID`"
+            );
+        }
+    }
+    // 同步内存：MQTT 构建时读的是 cfg.raw，不能只写文件不回写内存
+    match cfg.raw.iter_mut().find(|(k, _)| k == "设备ID") {
+        Some(slot) => slot.1 = id,
+        None => cfg.raw.push(("设备ID".to_string(), id)),
+    }
+}
+
 /// 校验权限配置是否自相矛盾（只写点位无法用于上报，提前提示）
 pub fn lint_table(table: &PointTable) -> Vec<String> {
     let mut warns = Vec::new();

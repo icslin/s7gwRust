@@ -4,7 +4,7 @@
 
 [English](README.en.md) | 简体中文
 
-[![version](https://img.shields.io/badge/version-0.11.2-blue.svg)](#版本演进)
+[![version](https://img.shields.io/badge/version-0.11.3-blue.svg)](#版本演进)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#编译)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#许可)
 
@@ -14,8 +14,6 @@
 
 单文件可执行，**不需要 snap7.dll**，纯 Rust 协议栈；同一份二进制可跑在 Windows x86-64、
 Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
-
-> 三菱 MC 协议 未真机实测，布尔类型可能显示异常。
 
 ---
 
@@ -154,7 +152,7 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | M1 | S7 协议栈、点位表、配置解析、`check/read/watch/write` | 已完成 |
 | M2 | `serve` 网关：周期采集 + Modbus TCP 从站 + MQTT + WebAPI | 已完成 |
 | M3 | 点表导出、双文件日志、IEC104 从站、SQLite 归档、Web 配置/实时/历史页 | 已完成 |
-| M4/M5 | 罗克韦尔 CIP、三菱 MC | 未开始 |
+| M4/M5 | 罗克韦尔 CIP、三菱 MC | 完成 |
 
 ### 3.2 版本汇总
 
@@ -195,6 +193,7 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | v0.11.0 | **新增三菱 MC 协议**（MELSEC 3E 帧二进制，TCP 5007）：批量读 0x0401 / 批量写 0x1401，支持 D/W/R/Z/TN/CN/SD（字）与 M/X/Y/B/L/S/SM（位），字软元件可按下标取位（`D100.3`），按"软元件 + 连续编号"合并成块；配置页协议列加 `mc`，IP 支持 `ip:端口`、`MC端口` 全局默认值；产品名统一为「工业协议转换网关」 |
 | v0.11.2 | 位软元件应答长度诊断：设备返回字节数超过"请求字数 × 2"时提示一次并说明按前 N 字节位图解析（正常 PLC 不触发，用于识别应答不规范的模拟器） |
 | v0.11.1 | MC 数值字节序可配（新增 `MC字节序`，四种取值 `le` / `le-hi` / `be` / `be-hi`，读写共用同一套换算）；**修复位软元件解析错位**（3E 位图固定"低字节放位 0~7"，改前按大端取导致 M20 被读成 M28、布尔值全乱）；`check` 与连接日志打印当前字节序 |
+| v0.11.3 | **允许 `控制器参数 = [ ]`**（0 台 PLC）：只开管理页面，不监听 Modbus / IEC104、不上报 MQTT，控制台与欢迎页提示"去配置页新增一台"，配好保存后自动重启开始转发；Web 端可以删到最后一台。**MQTT 客户端 ID 前缀固定 `s7gw`**（`s7gw-随机6位`）；**`设备ID` 留空/`default` → `<主机名>-随机6位` 并写回 config.ini 固定**（主机名可能重复，主题要唯一且稳定）；全量上报不再发空帧 |
 
 ### 3.3 按功能域看演进
 
@@ -291,6 +290,10 @@ s7gw/
 │  └─ ztest3.csv
 └─ logs/ sqlite_data/  （首次运行自动创建）
 ```
+
+> **第一次可以一台 PLC 都不配**（v0.11.3）：`控制器参数 = [ ]` 是合法配置，程序只启动管理页面，
+> 打开 `http://127.0.0.1:5008/` → 参数配置 → 新增一台（填 IP 与点位表）→ 保存，
+> 网关自动重启后开始采集与转发。空列表时不会监听 Modbus / IEC104，也不做 MQTT 数据上报。
 
 点位表列序（表头固定，GBK 编码与原版一致）：
 

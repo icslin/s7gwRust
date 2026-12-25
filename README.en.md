@@ -4,7 +4,7 @@
 
 English | [简体中文](README.md)
 
-[![version](https://img.shields.io/badge/version-0.11.2-blue.svg)](#version-history)
+[![version](https://img.shields.io/badge/version-0.11.3-blue.svg)](#version-history)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#build)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
@@ -193,6 +193,7 @@ logged and the next poll cycle refreshes the real value.
 | **v0.11.0** | **New Mitsubishi MC protocol (MELSEC 3E frame, binary, TCP 5007): batch read 0x0401 / batch write 0x1401, devices D/W/R/Z/TN/CN/SD (word) and M/X/Y/B/L/S/SM (bit), bit-in-word access (`D100.3`), merged blocks by "device + contiguous number"; protocol column accepts `mc`, IP may carry a port and a global `MC端口` provides the default; product renamed to "industrial protocol gateway"** |
 | v0.11.2 | Bit-device response length diagnostic: when a device returns more bytes than "requested words × 2" the gateway warns once and states it decodes the first N bytes as a bit map (never triggers on a conforming PLC; helps spot simulators with non-standard replies) |
 | v0.11.1 | Configurable byte order for MC values (new `MC字节序` with `le` / `le-hi` / `be` / `be-hi`, shared by reads and writes); **fixed bit-device decoding** (a 3E bit map always puts bits 0–7 in the low byte; the old big-endian read shifted every bit, so M20 came back as M28 and booleans looked garbled); `check` and the connection log print the effective byte order |
+| v0.11.3 | **`控制器参数 = [ ]` is now valid** (zero PLCs): only the admin UI starts — no Modbus / IEC104 listener, no MQTT data publishing — and both the console and the welcome page point to the config page; saving a device restarts the process and publishing resumes. The config page can now delete the last device. **MQTT client ID is always prefixed `s7gw`** (`s7gw-<6 random hex>`); **an empty / `default` `设备ID` becomes `<hostname>-<6 random hex>` and is written back to config.ini** (host names may collide; topics must be unique *and* stable); full-report mode no longer emits empty frames |
 
 ### Evolution by feature
 
@@ -292,6 +293,11 @@ s7gw/
 │  └─ ztest3.csv
 └─ logs/ sqlite_data/  (created on first run)
 ```
+
+> **You may start with zero PLCs** (v0.11.3): `控制器参数 = [ ]` is valid. Only the admin UI comes up —
+> open `http://127.0.0.1:5008/` → Configuration → "新增一台" (add IP and point table) → Save.
+> The gateway restarts itself and starts acquiring/forwarding. With an empty list it never listens on
+> Modbus / IEC104 and never publishes MQTT data.
 
 Point-table header (fixed column order, same as the Python version):
 

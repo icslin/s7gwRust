@@ -877,12 +877,12 @@ async fn api_config_post(State(st): State<AppState>, body: Bytes) -> impl IntoRe
 
     // ---- 1) 整份原文覆盖 ----
     if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-        let before = s7gw_core::load_config(&path).ok();
+        let before = s7gw_core::load_config_no_plc(&path).ok();
         return match save_raw(&path, text) {
             Ok(()) => {
                 info!("配置文件已被 Web 页整份改写（备份 config.ini.bak）");
                 // 整份改写同样走"有没有真变化"的判断，避免点了保存就白重启一次
-                let after = s7gw_core::load_config(&path).ok();
+                let after = s7gw_core::load_config_no_plc(&path).ok();
                 let diff = match (&before, &after) {
                     (Some(b), Some(a)) => s7gw_core::diff_config(b, a),
                     _ => s7gw_core::ConfigDiff::default(),
@@ -1005,17 +1005,14 @@ async fn api_config_post(State(st): State<AppState>, body: Bytes) -> impl IntoRe
                 enabled,
             });
         }
-        if rows.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "PLC 列表不能为空（至少一台）".to_string() })),
-            );
-        }
+        // v0.11.3：允许 PLC 列表为空（现场把最后一台删掉 / 新机还没配），
+        // 空列表保存后按“PLC 列表变更”走进程重启，重启后只开管理页面。
+        // 以前这里直接 400 拒绝，等于“删不掉最后一台”。
         plcs = Some(rows);
     }
 
     // 保存前的快照：用来判断"端口/开关"有没有变，变了才好决定重启哪个服务
-    let before = s7gw_core::load_config(&path).ok();
+    let before = s7gw_core::load_config_no_plc(&path).ok();
 
     match s7gw_core::save_config(&path, &scalars, plcs.as_deref()) {
         Ok(()) => {
@@ -1034,7 +1031,7 @@ async fn api_config_post(State(st): State<AppState>, body: Bytes) -> impl IntoRe
                 }
             }
             // 写回后立刻回读校验：写坏了要当场告诉用户，而不是等下次启动
-            let after = match s7gw_core::load_config(&path) {
+            let after = match s7gw_core::load_config_no_plc(&path) {
                 Ok(c) => c,
                 Err(e) => {
                     return (

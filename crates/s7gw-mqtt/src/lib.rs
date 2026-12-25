@@ -222,20 +222,29 @@ impl MqttConfig {
         let host = text(cfg, "地址").ok_or("MQTT 已启用但缺少 `地址`")?;
         let port = number(cfg, "端口").unwrap_or(1883);
         let sub_topic = text(cfg, "订阅主题").unwrap_or_else(|| "s7gw/cmd".to_string());
-        // 设备 ID：配置优先，否则用主机名（sanitize 过，主题里不能有 / + # 空格）
+        // 设备 ID：配置优先；空、或填了 `default` 占位 → `<主机名>-<随机6位>`（v0.11.3）
+        //
+        // 为什么不再直接用主机名：多台机器的计算机名可能撞（出厂台台都叫 DESKTOP-XXXX），
+        // 撞了就会在 broker 上共用一套 `<订阅主题>/<设备ID>/*` 主题、远程台里也分成一台，
+        // 两台互相顶替。加一段随机串保证唯一。
+        // 注意：CLI 启动时会把生成的 ID **写回 config.ini** 固定下来（见 app::ensure_device_id），
+        // 所以这段兜底（没走 CLI、直接调库）不应该改变每台设备已经定下来的主题。
         let device_id = match text(cfg, "设备ID") {
-            Some(v) => remote::sanitize_id(&v),
-            None => remote::sanitize_id(&hostname()),
+            Some(v) if !v.trim().is_empty() && !v.eq_ignore_ascii_case("default") => {
+                remote::sanitize_id(&v)
+            }
+            _ => auto_device_id(),
         };
-        // 客户端 ID：`ID` 空、或填了 `default` 占位，就自动生成 `设备ID-随机6位`
+        // 客户端 ID：`ID` 空、或填了 `default` 占位，就自动生成 `s7gw-随机6位`（v0.11.3）
         //
         // 为什么必须随机：MQTT 规范里"同一个 client_id 再次连接会把前一个踢下线"。
         // 同一台电脑上开两个实例（一个网关 + 一个远程台）都写死 `s7gw` 时，
         // 表现就是两边互相踢、日志里"下发通道关闭，5 秒后重连"永远停不下来。
-        // 带上设备 ID 是为了在 broker 的会话列表里一眼看出是哪台。
+        // 前缀固定 `s7gw`：在 broker 的会话列表里一眼看出这是哪一类客户端；
+        // 设备身份靠主题里的 `设备ID` 区分，不再和客户端 ID 混在一起。
         let client_id = match text(cfg, "ID") {
             Some(v) if !v.eq_ignore_ascii_case("default") => v,
-            _ => format!("{}-{}", device_id, short_rand()),
+            _ => format!("s7gw-{}", short_rand()),
         };
         // 上报间隔：**0 = 只做变化上报**（不再定时全量），>0 = 按该秒数定时全量（v0.9.1）
         //
@@ -356,6 +365,14 @@ fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "s7gw".to_string())
+}
+
+/// 自动生成设备 ID：`<主机名>-<随机6位>`（v0.11.3）
+///
+/// 对外公开是给 CLI 用的：启动时若 `设备ID` 留空/`default`，CLI 调它生成一次
+/// 并写回 config.ini，之后主题就固定了；命令行的 `remote` 模式也用它兜底。
+pub fn auto_device_id() -> String {
+    remote::sanitize_id(&format!("{}-{}", hostname(), short_rand()))
 }
 
 /// 6 位十六进制随机串（拼进 client_id，保证同机多实例不互相踢）
@@ -775,7 +792,12 @@ async fn session(
                 } else if now.duration_since(last_full) >= cfg.interval {
                     last_full = now;
                     let body = gw.json_values(false);
-                    emit(&client, cfg, &body, &mut pub_warned).await;
+                    // v0.11.3：允许 0 台 PLC。空点表时 `json_values` 就是 `{}`，
+                    // 以前照样按周期发出去，订阅端会收到一串没有内容的空帧；
+                    // 现在和"变化上报"一致：没有点位就不发（心跳仍然照发，操作台能看到在线）。
+                    if body != "{}" {
+                        emit(&client, cfg, &body, &mut pub_warned).await;
+                    }
                 }
                 // 在线心跳（retained）：操作台一订阅就知道有哪些设备、谁在线
                 let state_gap = if cfg.interval.is_zero() {

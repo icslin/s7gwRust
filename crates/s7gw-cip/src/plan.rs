@@ -186,6 +186,8 @@ mod tests {
             },
             access: Access::ReadWrite,
             ioa: None,
+
+            bacnet: None,
             archive_table: None,
             cip: Some(CipTarget {
                 tag: tag.to_string(),

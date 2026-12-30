@@ -18,6 +18,7 @@ s7gw-modbus = { path = "../s7gw-modbus" }
 s7gw-mqtt = { path = "../s7gw-mqtt" }
 s7gw-web = { path = "../s7gw-web" }
 s7gw-iec104 = { path = "../s7gw-iec104" }
+s7gw-bacnet = { path = "../s7gw-bacnet" }
 s7gw-store = { path = "../s7gw-store" }
 tokio.workspace = true
 clap.workspace = true

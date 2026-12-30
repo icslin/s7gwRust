@@ -805,6 +805,9 @@ fn plc_points(st: &Arc<PlcState>) -> serde_json::Value {
                 "mb_regs": entry.map(|e| e.regs),
                 "mb_coil": coil.map(|e| e.coil),
                 "ioa": p.ioa,
+                // BACnet 实例号：点表第 10 列；留空时实际用的是 ioa（前端照此显示即可）
+                "bacnet": p.bacnet.or(p.ioa),
+                "bacnet_from_column": p.bacnet.is_some(),
                 "archive_table": p.archive_table,
             })
         })

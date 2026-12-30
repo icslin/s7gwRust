@@ -109,6 +109,7 @@ pub fn export_modbus_table(
             "mb_regs": reg.map(|e| e.regs),
             "mb_coil": coil.map(|e| e.coil),
             "ioa": p.ioa,
+            "bacnet": p.bacnet,
             "archive_table": p.archive_table,
         }));
     }
@@ -158,6 +159,8 @@ mod tests {
             addr: parse_address(Area::Db(1), addr).unwrap(),
             access: Access::ReadWrite,
             ioa: Some(i as u32 + 1),
+
+            bacnet: None,
             archive_table: Some("表1".to_string()),
             cip: None,
         };

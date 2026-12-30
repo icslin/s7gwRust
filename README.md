@@ -1,10 +1,10 @@
 # s7gw
 
-**西门子 S7 / 三菱 MC / 罗克韦尔 CIP → Modbus TCP / IEC 60870-5-104 / MQTT / HTTP 工业协议转换网关（Rust 实现）**
+**西门子 S7 / 三菱 MC / 罗克韦尔 CIP → Modbus TCP / IEC 60870-5-104 / BACnet/IP / MQTT / HTTP 工业协议转换网关（Rust 实现）**
 
 [English](README.en.md) | 简体中文
 
-[![version](https://img.shields.io/badge/version-0.11.3-blue.svg)](#版本演进)
+[![version](https://img.shields.io/badge/version-0.12.7-blue.svg)](#版本演进)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#编译)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#许可)
 
@@ -39,9 +39,10 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | **S7 采集** | 纯 Rust 实现 ISO-on-TCP / COTP / S7comm；多台 PLC 并行采集，每台一个独立任务；只读、读写、写后读一致 |
 | **CIP 采集**（v0.10.0） | 纯 Rust 实现 EtherNet/IP 封装层 + CIP（TCP 44818），符号标签读写与对象属性读写；PLC 设备可 `cip-tags` 浏览标签自动生成点表，非 PLC 设备用预置标签名；每台设备一个独立任务 |
 | **MC 采集**（v0.11.0 / v0.11.1） | 纯 Rust 实现三菱 MC 协议（MELSEC 3E 帧，二进制，TCP 5007），批量读/写软元件；支持 D/W/R/Z/TN/CN/SD（字）与 M/X/Y/B/L/S/SM（位）；字软元件可按下标取位（`D100.3`）；按"软元件 + 连续编号"合并成块，可设单块字数上限；16/32 位字节序可配（`MC字节序`）；位软元件按 3E 位图固定规则解析；每台 PLC 一个独立任务 |
-| **点位表驱动** | CSV 点表（GBK/UTF-8 自识别），支持 bool / byte / int / word / dint / dword / real；S7 自动按区域合并读取块并可设单块上限，CIP 按"标签 + 数组下标"合并读取并可设单次元素上限，MC 按"软元件 + 连续编号"合并读取并可设单块**字数**上限 |
+| **点位表驱动** | CSV 点表（GBK/UTF-8 自识别），支持 bool / byte / int / word / uint / dint / dword / udint / real（S7 写法 `UInt`、`UDInt` 等价 word / dword，类型名大小写与全角不敏感）；S7 自动按区域合并读取块并可设单块上限，CIP 按"标签 + 数组下标"合并读取并可设单次元素上限，MC 按"软元件 + 连续编号"合并读取并可设单块**字数**上限 |
 | **Modbus TCP 从站** | 手写 MBAP/PDU，无第三方 Modbus 依赖；FC 01/02/03/04/05/06/0F/10；每台 PLC 一个从站单元号，一个 502 端口服务多台 |
 | **IEC 60870-5-104 从站** | 手写 APDU/ASDU；总召唤、变化上送、遥控/设定值下发；bool→遥信、int→标度化遥测、real→短浮点 |
+| **BACnet/IP 从站**（v0.12.0） | 手写 BVLC / NPDU / APDU（UDP 47808）；Who-Is/I-Am 发现、ReadProperty、ReadPropertyMultiple、WriteProperty；对象实例号取点表第 10 列 `BACnet实例`（留空回退第 6 列，见 v0.12.4），`bool`→BI/BV、数值→AI/AV，读写点自动为 Value 类型；离线点 status-flags 的 fault 位置 1；写入落 PLC 单写队列 |
 | **MQTT** | 定时全量（间隔 > 0）/ 只变化上报（间隔 = 0）；**写点位成功立即回送被写的点**（同批多点打包一帧）；`SetProperty` 下发；大点表自动分包；断线指数退避重连；设备级主题与远程管理通道 |
 | **HTTP / WebAPI** | `/get` `/set` `/post` `/points` `/health` `/ws`；请求体兼容 JSON / 表单 / 查询串 / GBK；`/ws` 实时推送 |
 | **Web 管理界面** | 登录鉴权（PBKDF2 哈希 + 可配会话有效期）；欢迎页 / 配置页 / 实时页 / 历史页四个页面，原生 JS 无外网依赖 |
@@ -193,6 +194,15 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | v0.11.0 | **新增三菱 MC 协议**（MELSEC 3E 帧二进制，TCP 5007）：批量读 0x0401 / 批量写 0x1401，支持 D/W/R/Z/TN/CN/SD（字）与 M/X/Y/B/L/S/SM（位），字软元件可按下标取位（`D100.3`），按"软元件 + 连续编号"合并成块；配置页协议列加 `mc`，IP 支持 `ip:端口`、`MC端口` 全局默认值；产品名统一为「工业协议转换网关」 |
 | v0.11.2 | 位软元件应答长度诊断：设备返回字节数超过"请求字数 × 2"时提示一次并说明按前 N 字节位图解析（正常 PLC 不触发，用于识别应答不规范的模拟器） |
 | v0.11.1 | MC 数值字节序可配（新增 `MC字节序`，四种取值 `le` / `le-hi` / `be` / `be-hi`，读写共用同一套换算）；**修复位软元件解析错位**（3E 位图固定"低字节放位 0~7"，改前按大端取导致 M20 被读成 M28、布尔值全乱）；`check` 与连接日志打印当前字节序 |
+| **v0.12.7** | **BACnet 中文编码增加 `gbk`**：`bacnet中文编码 = gbk` 走字符集 1（DBCS/GBK），解决讯饶 BACnetScan 这类按 GBK 解对象的扫描工具乱码；原有 `ucs2`（字符集 5 + UTF-16BE）、`utf8`（字符集 0）保留，三种可逐个试 |
+| **v0.12.7** | **数据类型按西门子写法**：点表第 2 列可用 `uint`（16 位无符号，同 word）、`udint`（32 位无符号，同 dword），大小写与全角不敏感；点表里类型写错/不认识的行**不再静默跳过**，日志会给出文件、行号、点位名、写错的值和支持的类型清单 || **v0.12.6** | **新参数进配置页**：`bacnet中文编码`（BACnet 卡片内）与 `日志重复抑制分钟`（通用项）都能在 Web「参数配置」页直接改，不用再手改 config.ini；BACnet 卡片说明同步改为"实例号取点表第 10 列，留空回退第 6 列" |
+| **v0.12.6** | **配置页补齐新增参数**：`bacnet中文编码`（BACnet/IP 从站卡片，ucs2 / utf8 二选一）、`日志重复抑制分钟`（通用参数，0 = 只报一次）都能在 Web 配置页改并保存，不用再手编 config.ini；改完按页面提示自动重启进程或热重启对应服务 |
+| **v0.12.5** | **修复 BACnet 中文名乱码**：原来字符集字节固定 0、正文发 UTF-8，YABE/bacpypes 认，但不少组态与扫描工具把字符集 0 当 ANSI/Latin-1 解，设备树里 `设备名@点位名` 全成 `è®¾å¤‡`。现在纯 ASCII 仍用字符集 0，含中文默认 **字符集 5 + UTF-16BE**，可用新配置 `bacnet中文编码 = ucs2 / utf8` 切换；超长名字按字符边界截断，UCS-2 不会切半个字 |
+| **v0.12.4** | **点表第 10 列 `BACnet实例`**：BACnet 对象实例号与第 6 列 IEC104 地址彻底分开编号（留空回退第 6 列，老点表零改动；写 `0` 表示不上 BACnet），启动日志提示有多少点走了回退；`/points` JSON 增 `bacnet` / `bacnet_from_column`；示例点表更新为 10 列。**日志重复抑制重做**：旧实现只跟"上一条"比，中间插一条别的日志就失效（端口被占用照样每 3 秒写一行）；改为按指纹缓存，WARN/ERROR 窗口 30 分钟可配（`日志重复抑制分钟`，`0` = 只报一次）、INFO/DEBUG 固定 60 秒，到期补一行「重复 N 次，已省略」 |
+| **v0.12.3** | **定位“扫得到、读不了”**：同机同端口时（BACnet Explorer 绑 127.0.0.1:47808、网关绑 0.0.0.0:47808），客户端发往 127.0.0.1 的 ReadProperty 会被它自己的 socket 吃掉，网关收不到，客户端只报 `Failed to read property PROP_OBJECT_LIST` 超时；客户端从回环地址请求时新增 WARN 提示“把网关端口改成 47809 后在客户端填 127.0.0.1:新端口”，并用原始 UDP 帧验证 object-list 应答本身正确 |
+| **v0.12.2** | **BACnet 现场可诊断**：收到 Who-Is 并回 I-Am 时打一行 INFO（2 秒限流，附实例号与请求范围），扫不到时一眼看出"请求有没有到网关"；`bacnet地址` 填了具体网卡 IP 时额外 WARN 提示"只在这张网卡监听，扫描工具的网口要选同一张"（多网卡机器最常见的坑）；广播 I-Am 的 BVLC 功能码改为标准 `0x0B` |
+| **v0.12.1** | **修复 BACnet 扫不到设备**（扫描工具与网关抢 47808 时绑定失败）：监听 socket 补 `SO_REUSEADDR`（Linux 另加 `SO_REUSEPORT`）与 `SO_BROADCAST`，可与其他 BACnet 工具/DMS 共用 47808；I-Am 除单播外再广播一份，扫描端不再被"独占 socket"吃掉 |
+| **v0.12.0** | **新增 BACnet/IP 从站**（UDP 47808）：Who-Is/I-Am 发现、ReadProperty、ReadPropertyMultiple、WriteProperty；点位映射沿用点表第 6 列当对象实例号（`bool`→BI/BV，数值→AI/AV，读写点自动为 Value 类型），离线点用 status-flags 的 fault 位标记。**Web 历史页趋势图纵轴可缩放**（滚轮以光标为锚、双击复位、手机端按钮）；**手机端适配**（实时值表格不再把"值"列挤没、导航横向滚动、图表横向滚动保字高）。**MQTT 远程操作台断连日志降噪**：连不上只提示一次，连上后才重新提示 |
 | v0.11.3 | **允许 `控制器参数 = [ ]`**（0 台 PLC）：只开管理页面，不监听 Modbus / IEC104、不上报 MQTT，控制台与欢迎页提示"去配置页新增一台"，配好保存后自动重启开始转发；Web 端可以删到最后一台。**MQTT 客户端 ID 前缀固定 `s7gw`**（`s7gw-随机6位`）；**`设备ID` 留空/`default` → `<主机名>-随机6位` 并写回 config.ini 固定**（主机名可能重复，主题要唯一且稳定）；全量上报不再发空帧 |
 
 ### 3.3 按功能域看演进
@@ -205,6 +215,7 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | MQTT | v0.2 | v0.7.1 设备级主题/密码、v0.7.x 分包、v0.8.5 退避降噪 |
 | WebAPI + 页面 | v0.2 | v0.6.0 端口拆分、v0.8.0 鉴权哈希、v0.8.4 图表类型、v0.8.7 重启遮罩 |
 | IEC104 | v0.4 | v0.5.0 热重启 |
+| BACnet/IP | v0.12.0 | Who-Is/读/读多/写；后续补 COV 订阅与跨网段路由 |
 | 归档 | v0.4 | v0.8.6 优雅关闭、v0.8.8 关归档断库、v0.9.0 批量落库 |
 | 远程运维 | v0.7.0 | v0.7.x 操作台逐步完善 |
 | 服务托管 | v0.7.0（Windows 看门狗） | v0.8.9（systemd 用户归属 + 端口能力） |
@@ -305,9 +316,11 @@ s7gw/
 ```
 
 - `起始位置`：字节偏移，可选位号（`12.1`）；`DB块地址`：区域编号（DB1 填 `1`，M 区填 `M`）
-- `数据类型`：bool / byte / int / word / dint / dword / real
+- `数据类型`：bool / byte / int / word / uint / dint / dword / udint / real（`UInt` = word、`UDInt` = dword，即 16 / 32 位无符号；类型名大小写、全角都不敏感；协议不支持的类型会跳过并写日志）
 - `IEC104地址`：IOA，空或 0 表示不上 104
 - `数据库表名`：归档表名，空表示不归档
+- `BACnet实例`（第 10 列，v0.12.4）：BACnet 对象实例号，与 `IEC104地址` 分开编号；
+  留空则回退用第 6 列（老点表零改动），写 `0` 表示这个点不上 BACnet
 
 **CIP 点表（v0.10.0）** 沿用同一套列，只是语义变了，多出可选的第 8、9 列：
 

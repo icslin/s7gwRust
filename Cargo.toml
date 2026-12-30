@@ -16,13 +16,14 @@ members = [
     "crates/s7gw-mqtt",
     "crates/s7gw-web",
     "crates/s7gw-iec104",
+    "crates/s7gw-bacnet",
     "crates/s7gw-store",
     "crates/s7gw-cli",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.11.3"
+version = "0.12.7"
 edition = "2021"
 license = "MIT"
 

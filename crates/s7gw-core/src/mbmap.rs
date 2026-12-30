@@ -194,6 +194,8 @@ mod tests {
                 .unwrap(),
                 access: Access::ReadWrite,
                 ioa: None,
+
+                bacnet: None,
                 archive_table: None,
                 cip: None,
             })

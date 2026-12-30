@@ -1,0 +1,15 @@
+[package]
+name = "s7gw-bacnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BACnet/IP 从站（Who-Is 发现 + 读属性 + 读多属性 + 写 present-value）"
+
+[dependencies]
+s7gw-core = { path = "../s7gw-core" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# 建 UDP socket 时要设 SO_REUSEADDR / SO_BROADCAST，std/tokio 都没有这两个接口
+socket2 = { version = "0.6", features = ["all"] }
+# 中文点位名按 GBK（字符集 1）编码时用
+encoding_rs.workspace = true

@@ -385,6 +385,8 @@ mod tests {
                     },
                     access: Access::ReadWrite,
                     ioa: None,
+
+                    bacnet: None,
                     archive_table: None,
                     cip: None,
                 },
@@ -399,6 +401,8 @@ mod tests {
                     },
                     access: Access::ReadWrite,
                     ioa: None,
+
+                    bacnet: None,
                     archive_table: None,
                     cip: None,
                 },

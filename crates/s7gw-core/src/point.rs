@@ -3,10 +3,13 @@
 //! ## CSV 列定义（与原版完全一致，GBK 编码）
 //!
 //! ```csv
-//! 名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名
-//! 布尔0,bool,0,1,读写,1,布尔表
-//! 浮点0,real,2,1,读写,10,
+//! 名称,数据类型,起始位置,DB块地址,权限,IEC104地址,数据库表名,标签名,对象寻址,BACnet实例
+//! 布尔0,bool,0,1,读写,1,布尔表,,,101
+//! 浮点0,real,2,1,读写,10,,,,1
 //! ```
+//!
+//! 第 10 列「BACnet实例」= BACnet 对象实例号（v0.12.4）；留空时沿用第 6 列 IEC104 地址，
+//! 第 6、10 列都空则该点不上 BACnet。
 //!
 //! ## 合并读取区间（对应原版 `max_min_size()`）
 //!
@@ -140,6 +143,10 @@ pub struct PointDef {
     pub access: Access,
     /// IEC104 信息对象地址（M3 用）
     pub ioa: Option<u32>,
+    /// BACnet 对象实例号（v0.12.4，点表第 10 列）
+    ///
+    /// 留空时表示"沿用第 6 列 IEC104 地址"（老点表零改动）；第 10 列和第 6 列都空则不上 BACnet。
+    pub bacnet: Option<u32>,
     /// 归档表名（M3 用）
     pub archive_table: Option<String>,
     /// CIP 目标（v0.10.0）；S7 点位为 `None`
@@ -240,8 +247,16 @@ impl PointTable {
             if cols.len() < 4 {
                 continue;
             }
-            // 数据类型非法 → 跳过（原版同样跳过，用于容忍表尾的说明行）
+            // 数据类型非法 → 跳过。表尾的说明行 / # 注释行不算错，保持安静；
+            // 但**看着像点位**（有名称、不是注释）却类型不认识时必须留一行日志，
+            // 否则现场只看到"少了个点"，不知道该改哪里（v0.12.7）
             let Some(dtype) = DataType::parse(cols[1]) else {
+                if !cols[0].trim().is_empty() && !raw_line.trim_start().starts_with('#') {
+                    warn!(
+                        "{}",
+                        type_unknown_hint(&file_label, line_no, cols[0].trim(), cols[1].trim())
+                    );
+                }
                 continue;
             };
             let name = cols[0].to_string();
@@ -291,6 +306,8 @@ impl PointTable {
             }
 
             let access = Access::parse(cols.get(4).copied().unwrap_or("读写"));
+            // 第 10 列：BACnet 对象实例号（留空则沿用第 6 列，兼容老点表）
+            let bacnet = cols.get(9).copied().and_then(parse_bacnet_col);
             let ioa = cols.get(5).and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
             let archive_table = cols
                 .get(6)
@@ -305,6 +322,8 @@ impl PointTable {
                 addr,
                 access,
                 ioa,
+
+                bacnet,
                 archive_table,
                 // S7 点位不带 CIP 目标
                 cip: None,
@@ -384,7 +403,13 @@ impl PointTable {
                 continue;
             }
             let Some(dtype) = DataType::parse(cols[1]) else {
-                // 第 2 列不是合法类型：说明行、注释行都走这里，不算错
+                // 第 2 列不是合法类型：说明行、注释行都走这里，不算错；
+                // 有名称又不是注释行的，要在日志里点名（v0.12.7）
+                if !cols[0].trim().is_empty() && !raw_line.trim_start().starts_with('#') {
+                    let hint = type_unknown_hint(&file_label, line_no, cols[0].trim(), cols[1].trim());
+                    warn!("{hint}");
+                    skips.push(hint);
+                }
                 continue;
             };
             let name = cols[0].to_string();
@@ -476,6 +501,8 @@ impl PointTable {
             }
 
             let access = Access::parse(cols.get(4).copied().unwrap_or("读写"));
+            // 第 10 列：BACnet 对象实例号（留空则沿用第 6 列，兼容老点表）
+            let bacnet = cols.get(9).copied().and_then(parse_bacnet_col);
             let ioa = cols.get(5).and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
             let archive_table = cols
                 .get(6)
@@ -499,6 +526,8 @@ impl PointTable {
                 },
                 access,
                 ioa,
+
+                bacnet,
                 archive_table,
                 cip: Some(cip),
             });
@@ -581,7 +610,13 @@ impl PointTable {
                 continue;
             }
             let Some(dtype) = DataType::parse(cols[1]) else {
-                // 第 2 列不是合法类型：说明行/注释行都走这里，不算错
+                // 第 2 列不是合法类型：说明行/注释行都走这里，不算错；
+                // 有名称又不是注释行的，要在日志里点名（v0.12.7）
+                if !cols[0].trim().is_empty() && !raw_line.trim_start().starts_with('#') {
+                    let hint = type_unknown_hint(&file_label, line_no, cols[0].trim(), cols[1].trim());
+                    warn!("{hint}");
+                    skips.push(hint);
+                }
                 continue;
             };
             let name = cols[0].to_string();
@@ -641,6 +676,8 @@ impl PointTable {
             }
 
             let access = Access::parse(cols.get(4).copied().unwrap_or("读写"));
+            // 第 10 列：BACnet 对象实例号（留空则沿用第 6 列，兼容老点表）
+            let bacnet = cols.get(9).copied().and_then(parse_bacnet_col);
             let ioa = cols
                 .get(5)
                 .and_then(|v| if v.is_empty() { None } else { v.parse().ok() });
@@ -657,6 +694,8 @@ impl PointTable {
                 addr,
                 access,
                 ioa,
+
+                bacnet,
                 archive_table,
                 // CIP 专用字段，MC 点位留空
                 cip: None,
@@ -745,12 +784,36 @@ impl PointTable {
     }
 }
 
+/// 点表第 2 列类型不认识时的统一提示（v0.12.7）
+///
+/// 原来这种情况是静默 `continue`，现场只看到"点少了"，没有任何线索。
+/// 现在保留安静跳过（表尾说明行不能被刷屏），但把具体行号、点位名、写错的值
+/// 和支持的类型清单一次性说清楚。
+fn type_unknown_hint(file: &str, line_no: usize, name: &str, raw: &str) -> String {
+    format!(
+        "[{file}:{line_no}] 点位 `{name}` 的类型 `{raw}` 不认识，已跳过（支持 bool/byte/int/word/uint/dint/dword/udint/real，大小写与全角不敏感）"
+    )
+}
+
 /// 清洗 CSV 单元格里的标签名
 ///
 /// 现场点表多数是 Excel 编辑后另存为 CSV 的，从 S7 点表复制粘贴时常带上：
 /// 前导制表符、成对的英文/中文引号、不间断空格（U+00A0）。这些都留着会让 CIP
 /// 按"精确符号名"匹配时全部读不到，报的还是设备侧 0x2107（符号不存在）——
 /// 排查方向会被彻底带偏，所以在这里一次性洗干净。
+/// 解析点表第 10 列「BACnet实例」：Excel 另存 CSV 时可能给单元格加英文/中文引号、
+/// 带全角空格，这些都先洗掉再按十进制解析；空串 / 洗不出来 → None（走回退逻辑）
+fn parse_bacnet_col(raw: &str) -> Option<u32> {
+    let t = raw.trim().trim_matches(|c| {
+        matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '\u{3000}')
+    });
+    if t.is_empty() {
+        None
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
 fn clean_tag(raw: &str) -> String {
     // 两端所有引号类字符（含中文引号）一起去掉，避免按字节切片踩到 UTF-8 边界
     let s = raw
@@ -871,6 +934,7 @@ mod tests {
             addr: Address::byte(Area::Db(1), byte),
             access: Access::ReadOnly,
             ioa: None,
+            bacnet: None,
             archive_table: None,
             cip: None,
         }
@@ -997,6 +1061,34 @@ mod tests {
         let p = write_csv("s7gw_cip_invalid.csv", text);
         let e = PointTable::from_csv_cip("L36ERM", 21, &p).unwrap_err().to_string();
         assert!(e.contains("没有任何有效 CIP 点位"), "实际: {e}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// v0.12.4：第 10 列「BACnet实例」独立于第 6 列 IEC104 地址
+    #[test]
+    fn tenth_column_bacnet_instance_is_independent() {
+        let text = concat!(
+            "名称,数据类型,起始位置,块地址,权限,IEC104地址,数据库表名,标签名,对象寻址,BACnet实例\n",
+            "供水温度,real,100,1,只读,1,,,,\"7\"\n",
+            "回水温度,real,102,1,只读,2,,,,\n",
+            "总电耗,real,130,1,只读,,,,,,\n",
+            "不上BACnet,real,132,1,只读,9,,,,0\n",
+        );
+        let p = write_csv("s7gw_bacnet_col.csv", text);
+        let t = PointTable::from_csv("PLC1", 1, &p)
+            .unwrap_or_else(|e| panic!("应能解析，实际报错: {e}"));
+        assert_eq!(t.len(), 4);
+        // 填了第 10 列（带 Excel 引号也要认）
+        assert_eq!(t.points[0].bacnet, Some(7));
+        assert_eq!(t.points[0].ioa, Some(1));
+        // 第 10 列留空 → None（BACnet 侧回退用 ioa）
+        assert_eq!(t.points[1].bacnet, None);
+        assert_eq!(t.points[1].ioa, Some(2));
+        // 两列都空 → 两个协议都不上
+        assert_eq!((t.points[2].bacnet, t.points[2].ioa), (None, None));
+        // 第 10 列写 0 → 明确不上，但 ioa 仍有效
+        assert_eq!(t.points[3].bacnet, Some(0));
+        assert_eq!(t.points[3].ioa, Some(9));
         let _ = std::fs::remove_file(&p);
     }
 }

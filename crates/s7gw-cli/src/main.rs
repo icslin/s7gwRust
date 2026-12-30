@@ -224,8 +224,21 @@ fn main() {
         .and_then(|c| c.get("控制台行数"))
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0);
+    // 相同 WARN/ERROR 多久允许重复一次：0 = 同一句话只报一次（默认 30 分钟）
+    let dedup_minutes = early
+        .as_ref()
+        .and_then(|c| c.get("日志重复抑制分钟"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(30);
 
-    logging::init(&log_dir, cli.verbose, cli.trace, write_log, console_lines);
+    logging::init(
+        &log_dir,
+        cli.verbose,
+        cli.trace,
+        write_log,
+        console_lines,
+        dedup_minutes,
+    );
 
     // 横幅：控制台做成常驻头部（行数限制清屏后仍在最上面），
     // run.log / write.log 顶部各写一份纯文本——作者信息不再用 info! 重复打
@@ -1389,6 +1402,8 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
     let mb_notify = Arc::new(Notify::new());
     let mqtt_notify = Arc::new(Notify::new());
     let iec_notify = Arc::new(Notify::new());
+    // v0.12.0：BACnet/IP 从站，改 bacnet* 键只重启它自己
+    let bac_notify = Arc::new(Notify::new());
     let web_notify = Arc::new(Notify::new());
     // 合并模式下两个开关其实是一个服务：共用一个 Notify，
     // 否则改了 webApi端口，管理界面那份还得再重启一次才生效
@@ -1445,6 +1460,18 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
                     "iec104站地址".to_string(),
                 ],
                 notify: Arc::clone(&iec_notify),
+            },
+            s7gw_web::ServiceSwitch {
+                label: "BACnet".to_string(),
+                keys: vec![
+                    "bacnet使能".to_string(),
+                    "bacnet地址".to_string(),
+                    "bacnet端口".to_string(),
+                    "bacnet设备实例".to_string(),
+                    "bacnet设备名".to_string(),
+                    "bacnet厂商ID".to_string(),
+                ],
+                notify: Arc::clone(&bac_notify),
             },
             s7gw_web::ServiceSwitch {
                 label: "WebAPI".to_string(),
@@ -1622,6 +1649,43 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
             ));
         }
 
+        // BACnet/IP 从站（v0.12.0）
+        {
+            let gw2 = Arc::clone(&gw);
+            let cfg_path = cfg.path.clone();
+            tokio::spawn(supervise(
+                "BACnet",
+                Arc::clone(&bac_notify),
+                cfg_path,
+                move |cfg, shut| match s7gw_bacnet::BacnetConfig::from_app(cfg) {
+                    Ok(Some(bac)) => {
+                        // 和 Modbus / IEC104 保持一致：0 台 PLC 不开端口，
+                        // 免得 BMS 读到一堆永远 0 的假点
+                        if cfg.plcs.is_empty() {
+                            warn!("BACnet  未配置 PLC，不启用 BACnet/IP 从站（配置好后重启自动开始）");
+                            return None;
+                        }
+                        let gw3 = Arc::clone(&gw2);
+                        let addr = format!("{}:{}", bac.bind, bac.port);
+                        Some(async move {
+                            s7gw_bacnet::serve(bac, gw3, shut).await.map_err(|e| {
+                                format!(
+                                    "监听 {addr} 失败: {e}\n\
+                                     提示：UDP 47808 被别的 BACnet 软件（如 YABE 的模拟设备、\
+                                     现场 BMS 采集端）占用时，换端口或先停掉对方"
+                                )
+                            })
+                        })
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        error!("BACnet 配置有误，不启动: {e}");
+                        None
+                    }
+                },
+            ));
+        }
+
         // ---- WebAPI（只给机器用）与管理界面（给人看）----
         // 两者地址+端口相同 → 合并成一个服务（老配置兼容）；否则各起一个
         // 三个分支（合并/WebAPI/管理界面）都要这三个值，统一在这里取一次
@@ -1793,6 +1857,7 @@ async fn cmd_serve(cfg: &AppConfig, args: ServeArgs, trace: bool) -> Res<()> {
         svc_on(flag(cfg, "mbtcp使能"))
             + svc_on(flag(cfg, "MQTT使能"))
             + svc_on(flag(cfg, "iec104使能"))
+            + svc_on(flag(cfg, "bacnet使能"))
             + svc_on(api_on)
             + svc_on(mgr_on)
     };

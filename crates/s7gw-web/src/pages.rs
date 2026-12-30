@@ -146,6 +146,47 @@ tbody tr:hover{background:var(--acc2)}
 .pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
 .pager .grow{flex:1}
 .pager input{width:78px;padding:6px 8px}
+/* ================= 手机端适配（v0.12.0）=================
+   桌面没问题，但现场值班常拿手机看实时值。窄屏下以前有三处明显毛病：
+   ① 顶部「品牌 + 导航 + 状态胶囊」三行都放不下，横向溢出；
+   ② 实时值表格是固定列宽（PLC 110 + 点位 280 + 类型 90 + 地址 120 = 600px），
+      超过手机宽度后浏览器把"值"列压成 0 宽 —— 这就是"卡片被裁剪、看不到实时值"；
+   ③ 历史页的图是 1000×340 的 viewBox 按 100% 宽度硬压，手机上字只有 2~3px 高。
+   处理原则：手机上先保证"这台 PLC 这个点现在是多少"能看清，信息可以少，不能糊。 */
+@media (max-width:760px){
+  header{gap:10px;padding:10px 12px;flex-wrap:wrap}
+  .brand{font-size:15px}
+  .brand small{display:none}
+  /* 导航自己横向滚：概览 + 参数配置 + 实时数据 + 历史数据 在 375px 宽下放不全 */
+  nav{order:3;flex:1 0 100%;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
+  nav::-webkit-scrollbar{display:none}
+  nav a{padding:6px 10px;font-size:13px;white-space:nowrap}
+  main{padding:12px}
+  .card{padding:14px;border-radius:12px}
+  .grid,.fgrid{grid-template-columns:1fr;gap:14px}
+  .bar{gap:8px}
+  /* 工具栏里的"定宽 210px"输入框在手机上会互相挤，改成占满一行 */
+  .bar input[type=datetime-local],.bar select,.bar input[type=text]{width:100%}
+  .bar .grow{flex:1 0 100%}
+  .two2{grid-template-columns:1fr}
+  /* 实时值表格：手机上只保留 PLC / 点位 / 值；类型和地址收起，
+     列宽改由内容自己算（auto），不再用 280px 死宽度把"值"列挤没 */
+  #rtTab{table-layout:auto}
+  #rtTab col{width:auto!important}
+  #rtTab th:nth-child(3),#rtTab td:nth-child(3),
+  #rtTab th:nth-child(4),#rtTab td:nth-child(4){display:none}
+  #rtTab td:nth-child(2){white-space:normal;word-break:break-all}
+  #rtTab td,#rtTab th{padding:7px 8px}
+  #rtTab td:nth-child(1){white-space:normal;font-size:12px}
+  .sel-list{max-height:38vh}
+  .tbl-wrap{max-height:50vh}
+  /* 图表：不压缩，改成可横向滚动；SVG 保底 640px 宽，字才看得清 */
+  .chart-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .chart-wrap svg{min-width:640px}
+  .legend{font-size:11px;gap:2px 10px}
+  .pager input{width:64px}
+  .toasts{top:8px;max-width:94vw}
+}
 "##;
 
 /// 页面公共骨架：`nav` 高亮当前页
@@ -447,7 +488,7 @@ function drawSum(h){
   // 必须在这页说清楚"下一步去哪操作"，否则现场会以为网关没起来
   const empty=h.total===0;
   document.getElementById('sum').innerHTML=
-    (empty?('<div class="err">当前 <b>0 台 PLC</b>：只启动了管理页面，Modbus / IEC104 / MQTT 数据转发均未启用。<br>'+
+    (empty?('<div class="err">当前 <b>0 台 PLC</b>：只启动了管理页面，Modbus / IEC104 / BACnet / MQTT 数据转发均未启用。<br>'+
       '请到 <a href="__BASE__/config"><b>参数配置</b></a> 点“新增一台”，填好 IP、点位表并保存，'+
       '网关会自动重启，之后开始转发。</div><br>'):'')+
     'PLC 在线 '+h.online+' / '+h.total+' 台，状态 '+ok+
@@ -546,6 +587,13 @@ const CARDS=[
      ['远程操作台使能','当操作台（1=开）','1 = 本机也能去操作别的网关（多一条 MQTT 连接，订阅 <订阅主题>/+/state）。纯网关填 0，省一条连接']]},
  {t:'IEC 104 从站', d:'遥信/遥测/遥控；dint、dword 不上送（转短浮点会丢精度）', e:'iec104使能',
   f:[['iec104地址','监听地址',''],['iec104端口','端口','默认 2404'],['iec104公共地址','公共地址','默认 1']]},
+ {t:'BACnet/IP 从站', d:'给楼宇自控（BMS / 冷热站群控 / 能耗平台）读点位：Who-Is 发现、读属性、读多属性、写设定值。对象实例号取点表第 10 列「BACnet实例」，该列留空则回退用第 6 列（IEC104 地址那一列）：bool→BI/BV，数值→AI/AV，读写点自动变 Value 类型', e:'bacnet使能',
+  f:[['bacnet地址','监听地址','0.0.0.0 = 所有网卡（要收广播 Who-Is 必须这样绑）'],
+     ['bacnet端口','端口','标准 47808；被现场其它 BACnet 软件占用时改（如 47809），BMS 侧要填一样的端口'],
+     ['bacnet设备实例','设备实例号','BMS 设备树里的设备号，同网段不能重复（0~4194302）'],
+     ['bacnet设备名','设备名','BMS 里显示的名字，如 三号楼冷站网关'],
+     ['bacnet厂商ID','厂商 ID','999 = 未注册的自用号；正式项目填 BACnet 协会分配号'],
+     ['bacnet中文编码','中文编码（ucs2/gbk/utf8）','客户端里中文名乱码就换一个试试（需重启）：ucs2（默认，字符集 5 + UTF-16BE，YABE 这类客户端不认）、gbk（字符集 1，国内扫描/组态工具多数按 GBK 解）、utf8（字符集 0 + UTF-8，国际上最通用）。三种都不行就先用英文/拼音给点位名，中文写进点位描述']]},
  {t:'WebAPI（数据接口）', d:'给组态/上位机用：/get /post /set /points /health。可以单独关掉，管理页面照常能开', e:'webApi使能',
   f:[['webApi地址','监听地址','0.0.0.0 表示所有网卡'],['webApi端口','端口','默认 5100']]},
  {t:'管理界面（页面）', d:'当前这个页面所在的服务：欢迎/配置/实时/历史 + /api + /ws。和 WebAPI 同端口时自动合并', e:'管理服务使能', edef:'1',
@@ -560,6 +608,8 @@ const GENERAL=[
  ['重连间隔','重连间隔（秒）','PLC 掉线后等多久重连，别设太小'],
  ['写入日志使能','写入日志（1=记录）','写 plc 的流水记到 logs/write.log，需重启'],
  ['控制台行数','控制台行数（0=不限）','限行模式下每屏只保留最近 N 行，横幅常驻，需重启'],
+ // v0.12.4：日志降噪窗口（端口占用、掉线这类告警多久才允许再写一次）
+ ['日志重复抑制分钟','重复告警间隔（分钟）','相同 WARN/ERROR 在这段时间内只写一次（默认 30）；填 0 = 同一句话只报一次，恢复前不再写；INFO 固定 60 秒（需重启）'],
  // v0.11.1：MC 的两个全局项挪到页面上，现场调字节序不用再手改 config.ini
  ['MC端口','MC 默认端口（留空=5007）','三菱 MC 的 TCP 端口；某台设备 IP 写成 ip:端口 时以 IP 为准（需重启）'],
  ['MC字节序','MC 字节序（le/le-hi/be/be-hi）','16 位与 32 位数值的拼接方式，默认 le。读数明显不对就按 le→be→le-hi→be-hi 依次试；位软元件 M/X/Y/B/L/S 的 0/1 不受这一项影响（需重启）'],
@@ -761,7 +811,7 @@ pub fn realtime(base: &str, console: bool) -> String {
     <div class="head"><h2>实时值</h2><span class="mut" style="font-size:12px" id="tick">—</span></div>
     <p class="desc">WebSocket 推送，约 2 次/秒；离线 PLC 的值显示为 —。表头"点位"右侧的竖条可拖宽该列</p>
     <div class="tbl-wrap">
-      <table style="table-layout:fixed">
+      <table id="rtTab" style="table-layout:fixed">
         <colgroup>
           <col style="width:110px">
           <col id="colName" style="width:var(--namew,280px)">
@@ -943,6 +993,10 @@ pub fn history(base: &str, console: bool) -> String {
 </div>
 <div class="card">
   <div class="head"><h2>趋势图</h2>
+    <!-- v0.12.0：纵轴可缩放。手机上没法用滚轮，给一对按钮 + 复位 -->
+    <button class="ghost" id="yIn" style="padding:4px 10px;font-size:12px" title="纵轴放大（鼠标滚轮向上也行）">纵轴＋</button>
+    <button class="ghost" id="yOut" style="padding:4px 10px;font-size:12px" title="纵轴缩小（鼠标滚轮向下也行）">纵轴－</button>
+    <button class="ghost" id="yRst" style="padding:4px 10px;font-size:12px" title="恢复自动范围（双击图表也行）">复位</button>
     <select id="ctype" style="width:110px">
       <option value="line">折线图</option><option value="bar">柱状图</option></select>
     <select id="bucket" style="width:150px">
@@ -952,7 +1006,7 @@ pub fn history(base: &str, console: bool) -> String {
       <option value="900">15 分钟</option><option value="3600">1 小时</option><option value="86400">1 天</option>
     </select>
   </div>
-  <div class="desc" id="chartInfo">按上方勾选的数据列画图；数据量大时后端先降采样再画，不会把浏览器卡住</div>
+  <div class="desc" id="chartInfo">按上方勾选的数据列画图；鼠标滚轮可缩放纵轴，双击图表恢复自动范围</div>
   <div class="legend" id="legend"></div>
   <div class="chart-wrap" id="chartWrap">
     <div class="mut" id="chartMsg">查询后显示趋势</div>
@@ -986,6 +1040,11 @@ pub fn history(base: &str, console: bool) -> String {
 let PAGE=100;
 let page=0,total=0,cols=[],shown=[],cache={};
 let chartData=null;
+// v0.12.0：趋势图纵轴缩放状态。
+//   yAuto = 本次数据的"自动范围"（min/max 加 8% 余量）
+//   yView = 用户缩放后的固定区间；null 表示仍按自动范围画
+// 换数据（重新查询 / 切换颗粒度 / 清空）时复位，否则会拿上一批数据的比例去套新数据
+let yView=null,yAuto=null;
 const COLORS=['#1664ff','#00b42a','#ff7d00','#f53f3f','#8f5cf7','#00b6c9','#b5a200','#e6459b'];
 const TSCOLS=['id','record_date','record_time'];
 const esc=s=>String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
@@ -1185,6 +1244,7 @@ function chartClear(text){
   const tip=document.getElementById('ctip');
   if(tip){tip.style.display='none';tip.innerHTML='';}
   chartData=null;
+  yView=null;yAuto=null;
   let m=document.getElementById('chartMsg');
   if(!m){
     wrap.insertAdjacentHTML('afterbegin','<div class="mut" id="chartMsg"></div>');
@@ -1216,6 +1276,8 @@ async function loadChart(){
       bucket:document.getElementById('bucket').value,points:240}));
     if(my!==chartSeq)return;                 // 有更新的请求在跑，这份丢掉
     if(d.error){chartClear('画图失败：'+d.error);spin(false);return;}
+    // 新数据进来，纵轴回到自动范围（上一批的缩放比例对新数据没有意义）
+    yView=null;
     chartData=d;
     drawChart();
   }catch(e){if(my===chartSeq)chartClear('画图失败：'+e);}
@@ -1258,6 +1320,10 @@ function drawChart(){
   if(!isFinite(lo)){lo=0;hi=1;}
   if(hi===lo){hi=lo+1;lo=lo-1;}
   const pad=(hi-lo)*0.08; lo-=pad; hi+=pad;
+  // 记录"自动范围"：纵轴缩放的上下限与复位都以它为基准
+  yAuto={lo,hi};
+  // 用户缩放过的区间优先（比如盯 22~26℃ 这一段，不想被 0℃ 的离群点拉平）
+  if(yView&&yView.hi>yView.lo){lo=yView.lo;hi=yView.hi;}
   const X=i=>L+(n===1?iw/2:(i/(n-1))*iw);
   const Y=v=>T+ih-(v-lo)/(hi-lo)*ih;
 
@@ -1331,11 +1397,13 @@ function drawChart(){
   const nData=dataCols().length;
   info.textContent=`颗粒度 ${b} · ${D.times.length} 个点`
     +(D.total?`（区间内 ${D.total} 条原始记录，已聚合）`:'')
-    +(nData>CHART_MAX?` · 趋势图最多 ${CHART_MAX} 条线，当前只画了前 ${CHART_MAX} 条（已勾选 ${nData} 列）`:'');
+    +(nData>CHART_MAX?` · 趋势图最多 ${CHART_MAX} 条线，当前只画了前 ${CHART_MAX} 条（已勾选 ${nData} 列）`:'')
+    +(yView?' · 纵轴已放大（双击图表或点「复位」恢复自动范围）':'');
 
   const svg=wrap.querySelector('svg');
   const hit=svg.querySelector('#hit'), hx=svg.querySelector('#hx');
-  svg.addEventListener('mousemove',ev=>{
+  // 悬停/点按：竖线 + 提示框。v0.12.0 用 pointer 事件，手机上点一下也能看值
+  const showTip=ev=>{
     const box=svg.getBoundingClientRect();
     // viewBox 与 CSS 尺寸不同，按比例换算
     const vx=(ev.clientX-box.left)/box.width*W;
@@ -1349,11 +1417,47 @@ function drawChart(){
     const left=px/W*box.width;
     ctip.style.left=Math.min(box.width-160,Math.max(0,left+12))+'px';
     ctip.style.top='8px';
-  });
-  svg.addEventListener('mouseleave',()=>{
+  };
+  svg.addEventListener('pointermove',showTip);
+  svg.addEventListener('pointerdown',showTip);
+  svg.addEventListener('pointerleave',()=>{
     ctip.style.display='none';hx.style.display='none';
   });
+
+  // ---- 纵轴缩放（v0.12.0）----
+  // 滚轮：以"光标所指的数值"为锚点缩放，锚点处的曲线不会被推走
+  svg.addEventListener('wheel',ev=>{
+    ev.preventDefault();
+    const box=svg.getBoundingClientRect();
+    const py=(ev.clientY-box.top)/box.height*H;
+    const anchor=lo+(T+ih-py)/ih*(hi-lo);   // 屏幕 y → 数值
+    zoomY(ev.deltaY>0?1/0.85:0.85,anchor);
+  },{passive:false});
+  svg.addEventListener('dblclick',yReset);
 }
+
+// 缩放纵轴：f<1 放大（跨度变小），f>1 缩小；anchor 为锚点数值（省略则按区间中点）
+function zoomY(f,anchor){
+  if(!yAuto)return;
+  const cur=yView||yAuto;
+  const span=cur.hi-cur.lo;
+  if(!(span>0)||!isFinite(span))return;
+  const a=(anchor===undefined||anchor===null)?(cur.lo+cur.hi)/2:anchor;
+  let nl=a+(cur.lo-a)*f, nh=a+(cur.hi-a)*f;
+  const autoSpan=yAuto.hi-yAuto.lo;
+  // 下限：再缩就只剩一条线了；上限：缩太远图表会变成一条平线
+  const minSpan=autoSpan*0.002, maxSpan=autoSpan*200;
+  if(nh-nl<minSpan){const m=(nl+nh)/2;nl=m-minSpan/2;nh=m+minSpan/2;}
+  if(nh-nl>maxSpan){const m=(nl+nh)/2;nl=m-maxSpan/2;nh=m+maxSpan/2;}
+  if(!isFinite(nl)||!isFinite(nh))return;
+  yView={lo:nl,hi:nh};
+  drawChart();
+}
+function yReset(){yView=null;drawChart();}
+// 手机上没有滚轮，用按钮凑：以区间中点为锚放大/缩小
+document.getElementById('yIn').addEventListener('click',()=>zoomY(0.7));
+document.getElementById('yOut').addEventListener('click',()=>zoomY(1/0.7));
+document.getElementById('yRst').addEventListener('click',yReset);
 // v0.9.1：只导出当前勾选的列（以前不管勾了什么，导出的都是整张表）
 // v0.9.2：和查询一样必须先选时间范围（导出上限 10 万行，不给范围等于把整库拖下来）
 function exportCsv(){

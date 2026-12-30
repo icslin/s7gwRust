@@ -223,10 +223,12 @@ impl Plan {
                     );
                     continue;
                 }
-                // dint/dword 没有对应的 Kind（转短浮点会丢精度），跳过并提示
+                // dint/dword 没有对应的 Kind（转短浮点会丢精度），跳过并提示。
+                // dword 与西门子的 UDInt / UInt32 是同一类型，提示里一并写出来，
+                // 免得现场以为"我写的是 udint，跟 dword 不一样"（v0.12.7）
                 let Some(kind) = Kind::of(p.dtype) else {
                     info!(
-                        "点位 `{}`（{}）不上 104：32 位整数转短浮点会丢精度，请改用 real 点位",
+                        "点位 `{}`（{}）不上 104：32 位整数（dint / dword·UDInt·UInt32）转短浮点会丢精度，请改用 real 点位或从 104 侧去掉该点",
                         p.name,
                         p.dtype.as_str()
                     );

@@ -12,7 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 首发日期（M1 交付日）
 pub const FIRST_RELEASE: &str = "2026年12月17日";
 /// 更新日期：每次发版手改这一行（编译期拿不到构建日期，除非加 build.rs，不值得）
-pub const UPDATE_DATE: &str = "2026年12月25日";
+pub const UPDATE_DATE: &str = "2026年12月29日";
 
 /// 仓库地址 / 博客 / 邮箱 / 声明
 const REPO: &str = "https://gitee.com/icsteam/siemens-s7-convert";
@@ -20,7 +20,7 @@ const BLOG: &str = "https://blog.icsteam.cn";
 const MAIL: &str = "i@icssteam.cn";
 const DECL: &str = "使用 tokio / axum / rusqlite / rumqttc 等开源库";
 /// 一句话功能：现场贴图问"这是干嘛的"时能自证
-const WHAT: &str = "S7 / MC / CIP -> Modbus TCP / IEC 104 / MQTT / HTTP";
+const WHAT: &str = "S7 / MC / CIP -> Modbus TCP / IEC 104 / MQTT / HTTP / BACnet";
 
 /// 控制台横幅（3 行标题 + 信息区，颜色分层；原生绘制与 VT 终端都能显示）
 ///

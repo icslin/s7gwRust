@@ -149,18 +149,29 @@ impl RemoteHub {
         }
         let inner = Arc::clone(&self.0);
         tokio::spawn(async move {
-            let mut first = true;
+            // v0.12.0：连不上只提示一次。`quiet` = "本段连续失败已经提示过"，
+            // 一旦收到 ConnAck 就复位——于是"连上之后又断"会再提示一次，
+            // 而 broker 没起、地址写错这类持续失败不会每 5 秒刷屏。
+            let mut quiet = false;
             loop {
                 // 每次重连都重新建 client：rumqttc 的 client 与 eventloop 是配对的
                 let (client, mut ev) = AsyncClient::new(opts.clone(), 64);
                 *lock(&inner.client) = Some(client.clone());
                 let resp_filter = format!("{}/+/resp", inner.base);
                 let state_filter = format!("{}/+/state", inner.base);
-                info!("远程操作台 客户端 {client_id}  订阅 {resp_filter} ／ {state_filter}");
                 let mut subbed = false;
                 loop {
                     match ev.poll().await {
                         Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                            // 订阅信息挪到"连上之后"打：以前放在重连循环顶部，
+                            // 连不上时每 5 秒打一条，看着像反复连上
+                            info!(
+                                "远程操作台 已连上  客户端 {client_id}  订阅 {resp_filter} ／ {state_filter}"
+                            );
+                            if quiet {
+                                info!("远程操作台 连接已恢复");
+                                quiet = false;
+                            }
                             for f in [&resp_filter, &state_filter] {
                                 if let Err(e) = client.subscribe(f.as_str(), QoS::AtLeastOnce).await
                                 {
@@ -177,10 +188,11 @@ impl RemoteHub {
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            // 第一次就失败通常是账号/端口问题，值得 warn；之后每 5 秒刷一条太吵
-                            if first {
-                                warn!("远程操作台连接失败: {e}（5 秒后重试）");
-                                first = false;
+                            // 首次失败通常是账号/端口/网络问题，值得 warn；
+                            // 之后每 5 秒重试只走 debug，等连上再出问题才会重新 warn
+                            if !quiet {
+                                warn!("远程操作台连接失败: {e}（5 秒后重试，连上之前不再重复提示）");
+                                quiet = true;
                             } else {
                                 debug!("远程操作台连接中断: {e}");
                             }

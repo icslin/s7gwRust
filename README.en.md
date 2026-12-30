@@ -1,10 +1,10 @@
 # s7gw
 
-**Siemens S7 / Mitsubishi MC / Rockwell CIP → Modbus TCP / IEC 60870-5-104 / MQTT / HTTP industrial protocol gateway, written in Rust**
+**Siemens S7 / Mitsubishi MC / Rockwell CIP → Modbus TCP / IEC 60870-5-104 / BACnet/IP / MQTT / HTTP industrial protocol gateway, written in Rust**
 
 English | [简体中文](README.md)
 
-[![version](https://img.shields.io/badge/version-0.11.3-blue.svg)](#version-history)
+[![version](https://img.shields.io/badge/version-0.12.7-blue.svg)](#version-history)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#build)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
@@ -98,6 +98,7 @@ Windows x86-64, Linux x86-64 and Linux arm64 (static, no glibc needed on the tar
 | `s7gw-mc` | Mitsubishi MC stack (MELSEC 3E frame, binary) | Plain TCP 5007, no FFI; batch read 0x0401 / batch write 0x1401 (word unit); per-device merged reads |
 | `s7gw-modbus` | Modbus TCP slave | Hand-written MBAP/PDU, same exception codes as the original (`0B` = PLC offline) |
 | `s7gw-iec104` | IEC 60870-5-104 slave | Hand-written APDU/ASDU |
+| `s7gw-bacnet` | BACnet/IP slave (v0.12.0) | Hand-written BVLC / NPDU / APDU; Who-Is/I-Am, ReadProperty, ReadPropertyMultiple, WriteProperty; object instance = point-table column 6 |
 | `s7gw-mqtt` | MQTT publish / subscribe / remote admin | Per-device topics, fragmentation, backoff |
 | `s7gw-web` | WebAPI + four pages | axum, login, save classification, WebSocket |
 | `s7gw-store` | SQLite archiving, queries, chart aggregation, CSV export | WAL, one db per PLC, monthly rotation, 1-minute batch commit |
@@ -193,6 +194,10 @@ logged and the next poll cycle refreshes the real value.
 | **v0.11.0** | **New Mitsubishi MC protocol (MELSEC 3E frame, binary, TCP 5007): batch read 0x0401 / batch write 0x1401, devices D/W/R/Z/TN/CN/SD (word) and M/X/Y/B/L/S/SM (bit), bit-in-word access (`D100.3`), merged blocks by "device + contiguous number"; protocol column accepts `mc`, IP may carry a port and a global `MC端口` provides the default; product renamed to "industrial protocol gateway"** |
 | v0.11.2 | Bit-device response length diagnostic: when a device returns more bytes than "requested words × 2" the gateway warns once and states it decodes the first N bytes as a bit map (never triggers on a conforming PLC; helps spot simulators with non-standard replies) |
 | v0.11.1 | Configurable byte order for MC values (new `MC字节序` with `le` / `le-hi` / `be` / `be-hi`, shared by reads and writes); **fixed bit-device decoding** (a 3E bit map always puts bits 0–7 in the low byte; the old big-endian read shifted every bit, so M20 came back as M28 and booleans looked garbled); `check` and the connection log print the effective byte order |
+| **v0.12.3** | **Diagnosed "discovered but unreadable"**: when the client and the gateway share host **and** port (BACnet Explorer bound to 127.0.0.1:47808, gateway to 0.0.0.0:47808), the ReadProperty the client sends to 127.0.0.1 is delivered to its own socket, the gateway never sees it, and the client reports `Failed to read property PROP_OBJECT_LIST` after a timeout; a loopback peer now triggers a WARN telling you to move the gateway to port 47809 and target `127.0.0.1:<new port>`. The object-list ACK itself was verified correct with raw UDP frames |
+| **v0.12.2** | **BACnet is now diagnosable in the field**: answering a Who-Is logs one INFO line (throttled to 2 s) with the instance number and the requested range, so "is the request even reaching the gateway" is visible; when `bacnet地址` is set to a concrete NIC IP, a WARN reminds that only that NIC is served (the most common multi-NIC trap); the broadcast I-Am now uses the standard BVLC function `0x0B` |
+| **v0.12.1** | **Fixed "BACnet scanner cannot find the device"**: the listening socket now sets `SO_REUSEADDR` (plus `SO_REUSEPORT` on Linux) and `SO_BROADCAST`, so the gateway can share UDP 47808 with scanners/YABE/BMS; I-Am is sent both unicast and broadcast, so a co-bound scanner socket no longer swallows the reply |
+| **v0.12.0** | **BACnet/IP slave added** (UDP 47808): Who-Is/I-Am discovery, ReadProperty, ReadPropertyMultiple, WriteProperty. Objects reuse point-table column 6 as the instance number (`bool`→BI/BV, numeric→AI/AV, writable points become Value objects); offline points set the `fault` bit in status-flags. **History trend chart has a zoomable Y axis** (wheel zooms around the cursor, double-click resets, buttons for phones); **mobile layout fixed** (the realtime table no longer squeezes the value column to zero width, nav and charts scroll horizontally). **MQTT remote-console reconnect logging quieted**: a failing broker is reported once per outage, and only re-reported after a successful connection |
 | v0.11.3 | **`控制器参数 = [ ]` is now valid** (zero PLCs): only the admin UI starts — no Modbus / IEC104 listener, no MQTT data publishing — and both the console and the welcome page point to the config page; saving a device restarts the process and publishing resumes. The config page can now delete the last device. **MQTT client ID is always prefixed `s7gw`** (`s7gw-<6 random hex>`); **an empty / `default` `设备ID` becomes `<hostname>-<6 random hex>` and is written back to config.ini** (host names may collide; topics must be unique *and* stable); full-report mode no longer emits empty frames |
 
 ### Evolution by feature
@@ -525,6 +530,7 @@ gateway side must enable `远程管理使能` and set `远程密码`.
 | MQTT | `MQTT单包上限` / `MQTT分片字节` | Fragmentation thresholds |
 | MQTT | `远程管理使能` / `远程密码` / `重启主题` | Remote administration channel |
 | IEC104 | `iec104使能` / `iec104端口` / `iec104站地址` | Default port 2404 |
+| BACnet | `bacnet使能` / `bacnet地址` / `bacnet端口` / `bacnet设备实例` / `bacnet设备名` / `bacnet厂商ID` | v0.12.0; UDP 47808; object instance comes from point-table column 6 (shared with the IEC104 IOA column) |
 | Web | `webApi使能` / `webApi地址` / `webApi端口` / `webApi路由` | Machine-facing API |
 | Web | `管理服务使能` / `管理服务地址` / `管理服务端口` | Human-facing UI |
 | Web | `Web密码` / `Web会话有效期` | Login (PBKDF2 hash) |

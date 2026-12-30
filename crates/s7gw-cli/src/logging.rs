@@ -42,20 +42,37 @@ static CONSOLE: OnceLock<ConsoleWriter> = OnceLock::new();
 static VT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // =====================================================================
-// 重复抑制：同一条消息在窗口期内只输出一次
+// 重复抑制：同一句话在窗口期内只输出一次（v0.12.4 改成按指纹缓存）
 // =====================================================================
 //
-// 现场最常见的日志垃圾不是"内容多"，而是"同一句话每 1 秒一句"：
+// 现场最常见的日志垃圾不是"内容多"，而是"同一句话每 3 秒一句"：
 // PLC 掉线重连、broker 连不上、某个端口被占用……一晚上能刷出几十兆同样的行，
 // 把真正有用的那几行冲得找不见。
 //
-// 规则（控制台与 run.log 各自独立计数，互不影响）：
-// 1. 内容（去掉时间戳和颜色后）与上一条完全相同，且在 `DEDUP_WINDOW` 内 → 丢弃，只累加次数；
-// 2. 一旦出现不同的内容，先补一行「（上一条重复 N 次，已省略）」，再打新内容；
-// 3. 超过窗口期（说明已经隔了一分钟还在报），允许再输出一次——避免"一直坏着却永远不再提示"。
+// **v0.12.4 之前的做法有漏洞**：只跟"上一条"比。只要中间插进来任何一条别的日志
+// （采集摘要、Web 请求、另一台 PLC 的告警），比较基准就被顶掉，
+// 于是"端口被占用"照样每 3 秒落一行 —— 现场看到的就是"疯狂写日志"。
+//
+// 现在的规则（控制台与 run.log 各自独立计数，互不影响）：
+// 1. 每行算一个**指纹**（去掉 ANSI 颜色与行首时间戳），在缓存里查：
+//    同一个指纹在窗口期内出现过 → 丢弃，只累加次数（中间插别的日志不影响）；
+// 2. 窗口期按级别分开：WARN / ERROR 用 `日志重复抑制分钟`（默认 30 分钟，0 = 只报一次），
+//    INFO / DEBUG 固定 60 秒；
+// 3. 新内容输出前，如果它之前被抑制过 N 次，先补一行「（重复 N 次，已省略）」。
 
-/// 相同内容的抑制窗口
-const DEDUP_WINDOW: Duration = Duration::from_secs(60);
+/// INFO/DEBUG 的抑制窗口（这类日志本来就不该刷屏）
+const DEDUP_WINDOW_INFO: Duration = Duration::from_secs(60);
+
+/// WARN/ERROR 的抑制窗口，`init` 时按配置覆盖（默认 30 分钟；0 = 永不重复）
+static DEDUP_WINDOW_WARN: OnceLock<Duration> = OnceLock::new();
+
+/// 缓存上限：现场日志内容种类不会太多，超了按最久没出现的淘汰
+const DEDUP_MAX_ENTRIES: usize = 512;
+
+/// 当前 WARN/ERROR 的抑制窗口
+fn warn_window() -> Duration {
+    *DEDUP_WINDOW_WARN.get().unwrap_or(&Duration::from_secs(30 * 60))
+}
 
 /// 日志行指纹：去掉 ANSI 颜色序列和行首时间戳，剩下的内容才算"同一句话"
 fn fingerprint(line: &str) -> String {
@@ -99,36 +116,77 @@ fn fingerprint(line: &str) -> String {
 }
 
 /// 一行日志该不该输出
+#[derive(Debug)]
 enum Verdict {
     /// 新内容，正常输出
     Print,
     /// 与上一条相同（窗口内），丢弃
     Drop,
-    /// 新内容，但之前那条重复过 N 次，先补一行说明再输出本行
+    /// 这条内容之前被抑制过 N 次，先补一行说明再输出本行
     PrintAfter(u32),
 }
 
-/// 单个输出方向的重复抑制状态
+/// 单个输出方向的重复抑制状态（按指纹缓存，不看"上一条"是谁）
 #[derive(Default)]
 struct Dedup {
-    last: String,
-    at: Option<Instant>,
+    /// 指纹 → 该内容上次真正输出的时间 + 期间被抑制的次数
+    seen: std::collections::HashMap<String, Seen>,
+}
+
+/// 一条内容的历史
+struct Seen {
+    /// 上次真正输出的时刻
+    last: Instant,
+    /// 从那次输出到现在被丢弃了多少行
     repeats: u32,
 }
 
 impl Dedup {
     fn check(&mut self, line: &str) -> Verdict {
         let fp = fingerprint(line);
+        // WARN / ERROR 的窗口更长：现场"一直坏着"的状态不该每 5 分钟再写一遍
+        // 注意指纹已经剥掉行首时间戳，级别词可能落在最开头，所以两边补空格再比
+        let probe = format!(" {fp} ");
+        let is_alert = probe.contains(" WARN ") || probe.contains(" ERROR ");
+        let window = if is_alert {
+            warn_window()
+        } else {
+            DEDUP_WINDOW_INFO
+        };
         let now = Instant::now();
-        if let Some(t) = self.at {
-            if fp == self.last && now.duration_since(t) < DEDUP_WINDOW {
-                self.repeats += 1;
-                return Verdict::Drop;
+
+        let mut emit_now = true;
+        let mut repeats = 0;
+        match self.seen.get_mut(&fp) {
+            Some(s) => {
+                let fresh = now.duration_since(s.last) >= window;
+                if !fresh {
+                    // 窗口内：丢弃本行，只记次数
+                    s.repeats = s.repeats.saturating_add(1);
+                    emit_now = false;
+                } else {
+                    repeats = std::mem::take(&mut s.repeats);
+                    s.last = now;
+                }
+            }
+            None => {
+                // 缓存满了淘汰"最久没出现"的那条，防止常驻进程无限增长
+                if self.seen.len() >= DEDUP_MAX_ENTRIES {
+                    if let Some(k) = self
+                        .seen
+                        .iter()
+                        .min_by_key(|(_, v)| v.last)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.seen.remove(&k);
+                    }
+                }
+                self.seen.insert(fp, Seen { last: now, repeats: 0 });
             }
         }
-        let repeats = std::mem::take(&mut self.repeats);
-        self.last = fp;
-        self.at = Some(now);
+        if !emit_now {
+            return Verdict::Drop;
+        }
         if repeats > 0 {
             Verdict::PrintAfter(repeats)
         } else {
@@ -1143,7 +1201,21 @@ impl tracing_subscriber::fmt::time::FormatTime for SecondTimer {
 ///
 /// `verbose` 与 `trace` 的语义和 M1/M2 一致（0=warn / 1=info / 2=debug / 3+=trace）；
 /// `write_log` 来自配置 `写入日志使能`，关掉时**连控制台也不打**写入流水。
-pub fn init(log_dir: &Path, verbose: u8, trace: bool, write_log: bool, console_lines: usize) {
+pub fn init(
+    log_dir: &Path,
+    verbose: u8,
+    trace: bool,
+    write_log: bool,
+    console_lines: usize,
+    dedup_minutes: u32,
+) {
+    // 相同 WARN/ERROR 的抑制窗口：0 = 只报一次（窗口无限长），否则按配置分钟数
+    let w = if dedup_minutes == 0 {
+        Duration::from_secs(u64::MAX / 2)
+    } else {
+        Duration::from_secs(dedup_minutes as u64 * 60)
+    };
+    let _ = DEDUP_WINDOW_WARN.set(w);
     // 先打开 ANSI（不限行数模式下的颜色靠它），再决定任何输出
     // 返回值=true 表示这个控制台真的认 VT（Win7 的 conhost 不认，见 enable_vt）
     VT_OK.store(enable_vt(), std::sync::atomic::Ordering::Relaxed);
@@ -1249,12 +1321,11 @@ mod tests {
         assert!(matches!(d.check("甲"), Verdict::Print));
         assert!(matches!(d.check("甲"), Verdict::Drop));
         assert!(matches!(d.check("甲"), Verdict::Drop));
-        // 换内容：先补一行"重复了 2 次"，再打新内容
-        match d.check("乙") {
-            Verdict::PrintAfter(n) => assert_eq!(n, 2),
-            _ => panic!("应补一行重复说明"),
-        }
+        // 换内容：新内容照常输出（不再"借"别人的重复计数）
+        assert!(matches!(d.check("乙"), Verdict::Print));
         assert!(matches!(d.check("乙"), Verdict::Drop));
+        // 回到旧内容：仍在窗口内，继续抑制
+        assert!(matches!(d.check("甲"), Verdict::Drop));
     }
 
     #[test]
@@ -1263,5 +1334,51 @@ mod tests {
         let b = fingerprint("2026-12-18 10:00:09  WARN 连接失败");
         assert_eq!(a, b);
         assert!(a.contains("连接失败"));
+    }
+
+    /// v0.12.4 的关键行为：中间插了别的日志，也要继续抑制同一句话
+    /// （老实现只跟"上一条"比，插一条就被顶掉，于是每 3 秒照样落一行）
+    #[test]
+    fn dedup_survives_interleaved_lines() {
+        let mut d = Dedup::default();
+        let alert = "2026-12-18 10:00:01  ERROR [Modbus] 服务异常退出：端口被占用";
+        let info = "2026-12-18 10:00:02  INFO 采集完成";
+        assert!(matches!(d.check(alert), Verdict::Print));
+        for i in 0..5 {
+            // INFO 每 60 秒才允许重复一次，这里换着花样插别的日志
+            let other = format!("{info}#{i}");
+            assert!(matches!(d.check(&other), Verdict::Print));
+            assert!(matches!(d.check(alert), Verdict::Drop));
+        }
+        // 窗口到期（把时间拨旧 31 分钟）：补一行"重复 5 次"，再打告警
+        for (_, v) in d.seen.iter_mut() {
+            v.last = Instant::now() - Duration::from_secs(31 * 60);
+        }
+        match d.check(alert) {
+            Verdict::PrintAfter(n) => assert_eq!(n, 5),
+            other => panic!("应补一行重复说明，实际 {other:?}"),
+        }
+    }
+
+    /// WARN/ERROR 走配置窗口（默认 30 分钟），INFO 只有 60 秒
+    #[test]
+    fn dedup_window_differs_by_level() {
+        let _ = DEDUP_WINDOW_WARN.set(Duration::from_secs(30 * 60));
+        let mut d = Dedup::default();
+        let alert = "2026-12-18 10:00:01  WARN 端口被占用";
+        assert!(matches!(d.check(alert), Verdict::Print));
+        // 手动把它"放旧"到 5 分钟前：INFO 会重新输出，WARN 还在抑制中
+        let mut d2 = Dedup::default();
+        let info = "2026-12-18 10:00:01  INFO 采集完成";
+        d2.check(info);
+        for (k, v) in d2.seen.iter_mut() {
+            assert!(k.contains("INFO"));
+            v.last = Instant::now() - Duration::from_secs(120);
+        }
+        assert!(matches!(d2.check(info), Verdict::Print));
+        for (_, v) in d.seen.iter_mut() {
+            v.last = Instant::now() - Duration::from_secs(120);
+        }
+        assert!(matches!(d.check(alert), Verdict::Drop));
     }
 }

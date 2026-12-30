@@ -4,7 +4,7 @@
 
 [English](README.en.md) | 简体中文
 
-[![version](https://img.shields.io/badge/version-0.12.7-blue.svg)](#版本演进)
+[![version](https://img.shields.io/badge/version-0.12.12-blue.svg)](#版本演进)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#编译)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#许可)
 
@@ -194,8 +194,13 @@ Linux x86-64 与 Linux arm64（静态链接，目标机无需 glibc）。
 | v0.11.0 | **新增三菱 MC 协议**（MELSEC 3E 帧二进制，TCP 5007）：批量读 0x0401 / 批量写 0x1401，支持 D/W/R/Z/TN/CN/SD（字）与 M/X/Y/B/L/S/SM（位），字软元件可按下标取位（`D100.3`），按"软元件 + 连续编号"合并成块；配置页协议列加 `mc`，IP 支持 `ip:端口`、`MC端口` 全局默认值；产品名统一为「工业协议转换网关」 |
 | v0.11.2 | 位软元件应答长度诊断：设备返回字节数超过"请求字数 × 2"时提示一次并说明按前 N 字节位图解析（正常 PLC 不触发，用于识别应答不规范的模拟器） |
 | v0.11.1 | MC 数值字节序可配（新增 `MC字节序`，四种取值 `le` / `le-hi` / `be` / `be-hi`，读写共用同一套换算）；**修复位软元件解析错位**（3E 位图固定"低字节放位 0~7"，改前按大端取导致 M20 被读成 M28、布尔值全乱）；`check` 与连接日志打印当前字节序 |
+| **v0.12.12** | **修正属性号（关键）**：`all=8`、`required=105`、`optional=80`、`property-list=371`（原来错写成 4194303 / 4194302 / 4194301 和 87）。YABE 选中对象时发的是 RPM + `all(8)`，之前对不上号 → 属性面板整片 `UNKNOWN_PROPERTY`、看不到 `Present_Value` 所以写不了；现在能正常展开并写入。讯饶 BACnetScan 的 `Property_List` 读取也从"读错成 87(priority-array)"变成标准 371 |
+| **v0.12.11** | **不认识属性号直接写日志**：客户端读到一个网关没实现的属性号时，控制台打一行 `BACnet 客户端读不认识的属性：<对象>:<实例> 属性号 N（0xX）数组下标 …`（30 秒限流，轮询不刷屏），不用再靠 `-vv` 翻报文十六进制就能定位是哪个属性号 |
+| **v0.12.10** | **RPM 特殊属性号补全 + BACnet 报文十六进制日志**：`All` / `Required` 展开时按标准不再返回 `Property_List` 本身，`Optional` 回空列表；`-vv` 时打印 `BACnet ← / →` 的 BVLC 全帧十六进制，现场可直接看出客户端读的是哪个属性号 |
+| **v0.12.9** | **RPM 支持通配读**：YABE 选中对象时发的是一条 `ReadPropertyMultiple + All`，原来回 `ERROR_CLASS_PROPERTY` 导致右侧 Properties 面板空白。现在按标准把该对象的属性逐条展开（设备 20 条 / 点位 10 条）。通配号取值 v0.12.12 修正为 `all=8` / `required=105` / `optional=80` |
+| **v0.12.8** | **BACnet 能被第三方客户端直接写**：补上对象属性表 `Property_List`（标准号 371，v0.12.12 修正）、设备 `Protocol_Services_Supported(97)`（声明 readProperty / RPM / writeProperty）与 `Protocol_Object_Types_Supported(96)`。有意不做 Priority_Array（AV/BV 非 commandable，写入即生效，被 PLC 回读覆盖属正常现象） |
 | **v0.12.7** | **BACnet 中文编码增加 `gbk`**：`bacnet中文编码 = gbk` 走字符集 1（DBCS/GBK），解决讯饶 BACnetScan 这类按 GBK 解对象的扫描工具乱码；原有 `ucs2`（字符集 5 + UTF-16BE）、`utf8`（字符集 0）保留，三种可逐个试 |
-| **v0.12.7** | **数据类型按西门子写法**：点表第 2 列可用 `uint`（16 位无符号，同 word）、`udint`（32 位无符号，同 dword），大小写与全角不敏感；点表里类型写错/不认识的行**不再静默跳过**，日志会给出文件、行号、点位名、写错的值和支持的类型清单 || **v0.12.6** | **新参数进配置页**：`bacnet中文编码`（BACnet 卡片内）与 `日志重复抑制分钟`（通用项）都能在 Web「参数配置」页直接改，不用再手改 config.ini；BACnet 卡片说明同步改为"实例号取点表第 10 列，留空回退第 6 列" |
+| **v0.12.7** | **数据类型按西门子写法**：点表第 2 列可用 `uint`（16 位无符号，同 word）、`udint`（32 位无符号，同 dword），大小写与全角不敏感；点表里类型写错/不认识的行**不再静默跳过**，日志会给出文件、行号、点位名、写错的值和支持的类型清单 |
 | **v0.12.6** | **配置页补齐新增参数**：`bacnet中文编码`（BACnet/IP 从站卡片，ucs2 / utf8 二选一）、`日志重复抑制分钟`（通用参数，0 = 只报一次）都能在 Web 配置页改并保存，不用再手编 config.ini；改完按页面提示自动重启进程或热重启对应服务 |
 | **v0.12.5** | **修复 BACnet 中文名乱码**：原来字符集字节固定 0、正文发 UTF-8，YABE/bacpypes 认，但不少组态与扫描工具把字符集 0 当 ANSI/Latin-1 解，设备树里 `设备名@点位名` 全成 `è®¾å¤‡`。现在纯 ASCII 仍用字符集 0，含中文默认 **字符集 5 + UTF-16BE**，可用新配置 `bacnet中文编码 = ucs2 / utf8` 切换；超长名字按字符边界截断，UCS-2 不会切半个字 |
 | **v0.12.4** | **点表第 10 列 `BACnet实例`**：BACnet 对象实例号与第 6 列 IEC104 地址彻底分开编号（留空回退第 6 列，老点表零改动；写 `0` 表示不上 BACnet），启动日志提示有多少点走了回退；`/points` JSON 增 `bacnet` / `bacnet_from_column`；示例点表更新为 10 列。**日志重复抑制重做**：旧实现只跟"上一条"比，中间插一条别的日志就失效（端口被占用照样每 3 秒写一行）；改为按指纹缓存，WARN/ERROR 窗口 30 分钟可配（`日志重复抑制分钟`，`0` = 只报一次）、INFO/DEBUG 固定 60 秒，到期补一行「重复 N 次，已省略」 |

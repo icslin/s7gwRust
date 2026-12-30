@@ -4,7 +4,7 @@
 
 English | [简体中文](README.md)
 
-[![version](https://img.shields.io/badge/version-0.12.7-blue.svg)](#version-history)
+[![version](https://img.shields.io/badge/version-0.12.12-blue.svg)](#version-history)
 [![rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](#build)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
@@ -194,6 +194,8 @@ logged and the next poll cycle refreshes the real value.
 | **v0.11.0** | **New Mitsubishi MC protocol (MELSEC 3E frame, binary, TCP 5007): batch read 0x0401 / batch write 0x1401, devices D/W/R/Z/TN/CN/SD (word) and M/X/Y/B/L/S/SM (bit), bit-in-word access (`D100.3`), merged blocks by "device + contiguous number"; protocol column accepts `mc`, IP may carry a port and a global `MC端口` provides the default; product renamed to "industrial protocol gateway"** |
 | v0.11.2 | Bit-device response length diagnostic: when a device returns more bytes than "requested words × 2" the gateway warns once and states it decodes the first N bytes as a bit map (never triggers on a conforming PLC; helps spot simulators with non-standard replies) |
 | v0.11.1 | Configurable byte order for MC values (new `MC字节序` with `le` / `le-hi` / `be` / `be-hi`, shared by reads and writes); **fixed bit-device decoding** (a 3E bit map always puts bits 0–7 in the low byte; the old big-endian read shifted every bit, so M20 came back as M28 and booleans looked garbled); `check` and the connection log print the effective byte order |
+| **v0.12.12** | **Property IDs corrected (critical)**: `all=8`, `required=105`, `optional=80`, `property-list=371` (were wrongly 4194303 / 4194302 / 4194301 and 87). YABE asks for a whole object with `ReadPropertyMultiple + all(8)`, so the expansion never matched and the properties pane showed only `ERROR_CLASS_PROPERTY` — no `Present_Value` row, hence "cannot write". Third-party clients can now read and write; `Property_List` is served under the standard 371 instead of 87 (priority-array) |
+| **v0.12.11** | **Unknown property IDs are logged**: when a client asks for a property the gateway does not implement, one WARN line names the object, the property number (decimal + hex) and the array index, throttled to 30 s so polling cannot flood the disk |
 | **v0.12.3** | **Diagnosed "discovered but unreadable"**: when the client and the gateway share host **and** port (BACnet Explorer bound to 127.0.0.1:47808, gateway to 0.0.0.0:47808), the ReadProperty the client sends to 127.0.0.1 is delivered to its own socket, the gateway never sees it, and the client reports `Failed to read property PROP_OBJECT_LIST` after a timeout; a loopback peer now triggers a WARN telling you to move the gateway to port 47809 and target `127.0.0.1:<new port>`. The object-list ACK itself was verified correct with raw UDP frames |
 | **v0.12.2** | **BACnet is now diagnosable in the field**: answering a Who-Is logs one INFO line (throttled to 2 s) with the instance number and the requested range, so "is the request even reaching the gateway" is visible; when `bacnet地址` is set to a concrete NIC IP, a WARN reminds that only that NIC is served (the most common multi-NIC trap); the broadcast I-Am now uses the standard BVLC function `0x0B` |
 | **v0.12.1** | **Fixed "BACnet scanner cannot find the device"**: the listening socket now sets `SO_REUSEADDR` (plus `SO_REUSEPORT` on Linux) and `SO_BROADCAST`, so the gateway can share UDP 47808 with scanners/YABE/BMS; I-Am is sent both unicast and broadcast, so a co-bound scanner socket no longer swallows the reply |

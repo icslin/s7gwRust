@@ -182,6 +182,94 @@ impl Obj {
     }
 }
 
+/// 数组型属性的通用编码（v0.12.8）
+///
+/// BACnet 约定：下标 0 = 元素个数，不带下标 / 下标 0xFFFFFFFF = 整个数组，
+/// 其余 = 第 index 个元素（1 起）。属性和对象列表都走这一套。
+/// 元素按 Enumerated 编码（Property_List 的元素类型是 BACnetPropertyIdentifier）。
+fn app_prop_array(ids: &[u32], index: Option<u32>) -> Result<Vec<u8>, (u32, u32)> {
+    // BACnet 错误码：invalid-array-index = 42
+    const ERR_INVALID_ARRAY_INDEX: u32 = 42;
+    let n = ids.len() as u32;
+    match index {
+        None | Some(0xFFFF_FFFF) => Ok(ids.iter().flat_map(|id| app_enum(*id)).collect()),
+        Some(0) => Ok(app_unsigned(n)),
+        Some(i) if i <= n => Ok(app_enum(ids[i as usize - 1])),
+        Some(_) => Err((ERR_CLASS_PROPERTY, ERR_INVALID_ARRAY_INDEX)),
+    }
+}
+
+/// 点位对象支持哪些属性（顺序即 Property_List 返回顺序）
+///
+/// 没有 Property_List，YABE 之类的客户端属性面板就是空的、看不到 Present_Value，
+/// 也就没有地方点着改值——表现成"这个网关不支持写"，其实是少了一张属性表。
+fn point_property_list(obj: &Obj) -> Vec<u32> {
+    let mut v = vec![
+        PROP_OBJECT_IDENTIFIER,
+        PROP_OBJECT_NAME,
+        PROP_OBJECT_TYPE,
+        PROP_DESCRIPTION,
+        PROP_PRESENT_VALUE,
+        PROP_STATUS_FLAGS,
+    ];
+    if obj.is_binary() {
+        v.push(PROP_POLARITY);
+    } else {
+        v.push(PROP_UNITS);
+    }
+    v.push(PROP_EVENT_STATE);
+    v.push(PROP_OUT_OF_SERVICE);
+    v.push(PROP_PROPERTY_LIST);
+    v
+}
+
+/// 设备对象支持哪些属性
+fn device_property_list() -> Vec<u32> {
+    vec![
+        PROP_OBJECT_IDENTIFIER,
+        PROP_OBJECT_NAME,
+        PROP_OBJECT_TYPE,
+        PROP_DESCRIPTION,
+        PROP_OBJECT_LIST,
+        PROP_PROPERTY_LIST,
+        PROP_PROTOCOL_OBJECT_TYPES_SUPPORTED,
+        PROP_PROTOCOL_SERVICES_SUPPORTED,
+        PROP_MAX_APDU_LENGTH_ACCEPTED,
+        PROP_SEGMENTATION_SUPPORTED,
+        PROP_PROTOCOL_VERSION,
+        PROP_PROTOCOL_REVISION,
+        PROP_VENDOR_IDENTIFIER,
+        PROP_VENDOR_NAME,
+        PROP_MODEL_NAME,
+        PROP_APPLICATION_SOFTWARE_VERSION,
+        PROP_FIRMWARE_REVISION,
+        PROP_SYSTEM_STATUS,
+        PROP_APDU_TIMEOUT,
+        PROP_NUMBER_OF_APDU_RETRIES,
+    ]
+}
+
+/// 支持的服务位串（40 位，位号按 ASHRAE 135）
+///
+/// 只声明真正实现了的三个：readProperty(12)、readPropertyMultiple(14)、writeProperty(15)。
+/// 客户端（尤其 Desigo / 组态）会先读这张表，没声明写服务就把写入口灰掉。
+fn services_supported() -> Vec<u8> {
+    let mut bits = vec![false; 40];
+    bits[12] = true; // readProperty
+    bits[14] = true; // readPropertyMultiple
+    bits[15] = true; // writeProperty
+    app_bitstr(&bits)
+}
+
+/// 支持的对象类型位串（62 位）：analog-input(0) / analog-value(2) / binary-input(3) / binary-value(5) / device(8)
+fn object_types_supported() -> Vec<u8> {
+    let mut bits = vec![false; 62];
+    for i in [0usize, 2, 3, 5, 8] {
+        bits[i] = true;
+    }
+    app_bitstr(&bits)
+}
+
 /// 全部点位的 BACnet 规划（启动时算一次）
 pub struct Plan {
     /// 对象列表（按点表顺序）
@@ -368,6 +456,8 @@ fn read_prop(
         PROP_OUT_OF_SERVICE => Ok(app_bool(false)),
         PROP_POLARITY => Ok(app_enum(0)),
         PROP_UNITS => Ok(app_enum(95)), // 95 = no-units，具体工程量纲由点位名说明
+        // 属性表（v0.12.8）：客户端靠它列出属性，缺了属性面板就是空白
+        PROP_PROPERTY_LIST => app_prop_array(&point_property_list(obj), index),
         _ => Err((ERR_CLASS_PROPERTY, ERR_UNKNOWN_PROPERTY)),
     }
 }
@@ -413,6 +503,10 @@ fn device_prop(
         }
         PROP_MAX_APDU_LENGTH_ACCEPTED => Ok(app_unsigned(MAX_APDU as u32)),
         PROP_SEGMENTATION_SUPPORTED => Ok(app_enum(SEGMENTATION_NONE as u32)),
+        // 下面三条是 v0.12.8 补的互操作项：客户端据此知道"有哪些属性 / 支持什么服务 / 有哪些对象类型"
+        PROP_PROPERTY_LIST => app_prop_array(&device_property_list(), index),
+        PROP_PROTOCOL_SERVICES_SUPPORTED => Ok(services_supported()),
+        PROP_PROTOCOL_OBJECT_TYPES_SUPPORTED => Ok(object_types_supported()),
         PROP_PROTOCOL_VERSION => Ok(app_unsigned(1)),
         PROP_PROTOCOL_REVISION => Ok(app_unsigned(24)),
         PROP_VENDOR_IDENTIFIER => Ok(app_unsigned(cfg.vendor as u32)),
@@ -544,7 +638,12 @@ fn handle_confirmed(cfg: &BacnetConfig, plan: &Plan, apdu: &[u8]) -> Option<Vec<
                     body.push(closing(3));
                     complex_ack(invoke, 12, &body)
                 }
-                Err((class, code)) => error_pdu(invoke, 12, class, code),
+                Err((class, code)) => {
+                    if code == ERR_UNKNOWN_PROPERTY {
+                        note_unknown_prop(otype, inst, prop, index, "ReadProperty");
+                    }
+                    error_pdu(invoke, 12, class, code)
+                }
             }
         }
         // ReadPropertyMultiple
@@ -761,21 +860,65 @@ fn build_rpm_ack(cfg: &BacnetConfig, plan: &Plan, specs: &[ReadSpec]) -> Option<
         body.extend(ctx_objid(0, s.otype, s.inst));
         body.push(opening(1));
         for (prop, index) in &s.props {
-            body.extend(ctx_enum(2, *prop));
-            if let Some(i) = index {
-                body.extend(ctx_unsigned(3, *i));
+            // 可选属性：本网关一条都没有，按标准"结果列表存在但为空"→ 什么都不发（v0.12.9）
+            if *prop == PROP_OPTIONAL {
+                continue;
             }
-            match read_prop(cfg, plan, s.otype, s.inst, *prop, *index) {
-                Ok(v) => {
-                    body.push(opening(4));
-                    body.extend(v);
-                    body.push(closing(4));
+            // `All(4194303)` / `Required(4194302)`：客户端一次要一整批属性（YABE 选中对象时就这么发）。
+            // 按标准要把被请求对象的属性逐条展开成独立的结果项，不能回一个错误，
+            // 否则属性面板整片是 ERROR_CLASS_PROPERTY（v0.12.8 起）
+            let expand = matches!(*prop, PROP_ALL | PROP_REQUIRED);
+            let ids: Vec<u32> = if expand {
+                // 请求的设备实例号不对 → 空表，下面统一按"未知对象"回错（不能整包丢掉）
+                if s.otype == OT_DEVICE {
+                    if s.inst == cfg.device {
+                        device_property_list()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    match plan.find(s.otype, s.inst) {
+                        Some(obj) => point_property_list(obj),
+                        None => Vec::new(),
+                    }
                 }
-                Err((class, code)) => {
-                    body.push(opening(5));
-                    body.extend(app_enum(class));
-                    body.extend(app_enum(code));
-                    body.push(closing(5));
+            } else {
+                vec![*prop]
+            };
+            if ids.is_empty() {
+                body.extend(ctx_enum(2, *prop));
+                body.push(opening(5));
+                body.extend(app_enum(ERR_CLASS_OBJECT));
+                body.extend(app_enum(ERR_UNKNOWN_OBJECT));
+                body.push(closing(5));
+                continue;
+            }
+            for id in ids {
+                // 标准 135 15.7.3.1.2：ALL / REQUIRED 展开时不得返回 Property_List 本身
+                if expand && id == PROP_PROPERTY_LIST {
+                    continue;
+                }
+                body.extend(ctx_enum(2, id));
+                // 展开出来的元素不带下标（下标只在客户端明确点名时才有意义）
+                let idx = if expand { None } else { *index };
+                if let Some(i) = idx {
+                    body.extend(ctx_unsigned(3, i));
+                }
+                match read_prop(cfg, plan, s.otype, s.inst, id, idx) {
+                    Ok(v) => {
+                        body.push(opening(4));
+                        body.extend(v);
+                        body.push(closing(4));
+                    }
+                    Err((class, code)) => {
+                        if code == ERR_UNKNOWN_PROPERTY {
+                            note_unknown_prop(s.otype, s.inst, id, idx, "ReadPropertyMultiple");
+                        }
+                        body.push(opening(5));
+                        body.extend(app_enum(class));
+                        body.extend(app_enum(code));
+                        body.push(closing(5));
+                    }
                 }
             }
         }
@@ -1050,6 +1193,34 @@ pub async fn serve(
 /// 回环客户端提醒的限流器：30 秒最多一行
 static LOOPBACK_LOG: WhoisLog = WhoisLog::new();
 
+/// 报文转十六进制（只在 debug 级日志里用）
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+        let _ = write!(s, "{b:02X} ");
+    }
+    s.trim_end().to_string()
+}
+
+/// 「客户端读了个我们不认识的属性」提示的限流器：30 秒最多一行
+static UNKNOWN_PROP_LOG: WhoisLog = WhoisLog::new();
+
+/// 把"到底哪个属性号不认识"直接写进日志（v0.12.11）
+///
+/// 现场只看到客户端弹 `ERROR_CLASS_PROPERTY / UNKNOWN_PROPERTY` 是查不下去的，
+/// 这里把对象、属性号（十进制 + 十六进制）、数组下标一次说清；30 秒限流，轮询不会刷屏。
+fn note_unknown_prop(otype: u16, inst: u32, prop: u32, index: Option<u32>, via: &str) {
+    UNKNOWN_PROP_LOG.notice(|| {
+        warn!(
+            "BACnet 客户端读不认识的属性（{via}）：{}:{} 属性号 {prop}（0x{prop:X}）数组下标 {} —— 已回 property/unknown-property",
+            type_label(otype),
+            inst,
+            index.map(|i| i.to_string()).unwrap_or_else(|| "-".to_string())
+        );
+    });
+}
+
 /// 处理一个报文并回包（单播给请求方，I-Am 另广播一份）
 async fn reply_to(
     sock: &UdpSocket,
@@ -1060,8 +1231,13 @@ async fn reply_to(
     peer: std::net::SocketAddr,
 ) {
     let Some(resp) = handle_datagram(cfg, plan, data) else {
+        // 不回的报文（网络层消息、非 Who-Is 的无应答服务）也要能看见，否则现场没法判断"它到底发没发"
+        debug!("BACnet ← {}  来自 {peer}（不回应）", hex(data));
         return;
     };
+    // -vv 时打印收发报文十六进制：现场排查"客户端到底读的是哪个属性号"全靠这一行
+    debug!("BACnet ← {}  来自 {peer}", hex(data));
+    debug!("BACnet → {}", hex(&resp));
     // 客户端与本网关同机、又从 127.0.0.1 发请求：单播回包会被它自己绑的 socket 接走，
     // 它后续发往 127.0.0.1:端口的读写也到不了网关（实测：同机同端口时请求被自己吃掉，
     // 客户端只表现为 "Failed to read property ..." 超时）。这里只提醒，不改协议行为。
@@ -1264,10 +1440,120 @@ mod tests {
         assert!(text.contains("s7gw-test"), "应答里应带设备名");
     }
 
+    /// YABE 选中对象时发的是 RPM + `All(4194303)`：必须把属性逐条展开，不能回一个属性错误
+    /// 应答里是否出现「[2] 上下文标签 + 属性号」（RPM 结果项）
+    fn has_ctx_prop(resp: &[u8], id: u32) -> bool {
+        let needle = ctx_enum(2, id);
+        resp.windows(needle.len()).any(|w| w == needle.as_slice())
+    }
+
+    /// 应答里是否出现「应用枚举 + 属性号」（Property_List 数组元素）
+    fn has_app_id(resp: &[u8], id: u32) -> bool {
+        let needle = app_enum(id);
+        resp.windows(needle.len()).any(|w| w == needle.as_slice())
+    }
+
+    #[test]
+    fn rpm_all_expands_every_property() {
+        let c = cfg();
+        let p = empty_plan();
+        let mut apdu = vec![0x00, 0x05, 0x09, 14];
+        apdu.extend(ctx_objid(0, OT_DEVICE, 1001));
+        apdu.push(opening(1));
+        apdu.extend(ctx_enum(0, PROP_ALL));
+        apdu.push(closing(1));
+        let mut req = vec![0x81, 0x0A, 0x00, 0x00, 0x01, 0x00];
+        req.extend(apdu);
+        let len = req.len();
+        req[2] = (len >> 8) as u8;
+        req[3] = (len & 0xFF) as u8;
+
+        let resp = handle_datagram(&c, &p, &req).expect("应当回 RPM 应答");
+        assert_eq!(&resp[6..9], &[0x30, 0x09, 14], "ComplexACK");
+        // 属性号在应答里是 [2] 上下文标签（0x29 + 1 字节值）。
+        // 标准不让 ALL 返回 Property_List 本身，所以是属性表长度 -1
+        let id_tags = resp.windows(1).filter(|w| w[0] == 0x29).count();
+        assert_eq!(id_tags, device_property_list().len() - 1);
+        // 关键几条要真的在里面（对象列表 76、服务声明 97）
+        for id in [PROP_OBJECT_LIST, PROP_PROTOCOL_SERVICES_SUPPORTED] {
+            assert!(has_ctx_prop(&resp, id), "应答里应含属性 {id}");
+        }
+        assert!(
+            !has_app_id(&resp, PROP_PROPERTY_LIST),
+            "ALL 不应返回 Property_List"
+        );
+        // 里面应能看到设备名
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("s7gw-test"));
+    }
+
+    /// 未知对象用 All 读：整包仍要正常回，只是该对象一项回"未知对象"错误
+    #[test]
+    fn rpm_all_unknown_object_reports_error_item() {
+        let c = cfg();
+        let p = empty_plan();
+        let mut apdu = vec![0x00, 0x05, 0x0A, 14];
+        apdu.extend(ctx_objid(0, OT_ANALOG_VALUE, 77));
+        apdu.push(opening(1));
+        apdu.extend(ctx_enum(0, PROP_ALL));
+        apdu.push(closing(1));
+        let mut req = vec![0x81, 0x0A, 0x00, 0x00, 0x01, 0x00];
+        req.extend(apdu);
+        let len = req.len();
+        req[2] = (len >> 8) as u8;
+        req[3] = (len & 0xFF) as u8;
+        let resp = handle_datagram(&c, &p, &req).expect("应当回 RPM 应答");
+        assert_eq!(&resp[6..9], &[0x30, 0x0A, 14]);
+        assert_eq!(resp.iter().filter(|b| **b == 0x5E).count(), 1, "一个 error 块");
+    }
+
     #[test]
     fn typed_conversion() {
         assert!(matches!(to_typed(DataType::Bool, 1.0), Value::Bool(true)));
         assert!(matches!(to_typed(DataType::Int, -3.2), Value::I16(-3)));
         assert!(matches!(to_typed(DataType::Word, 70000.0), Value::U16(65535)));
+    }
+
+    /// 设备对象要能报"支持哪些服务 / 哪些对象类型"，否则客户端不敢开写入口（v0.12.8）
+    #[test]
+    fn device_declares_services_and_object_types() {
+        let c = cfg();
+        let p = empty_plan();
+
+        // Property_List：应以对象标识 75 开头，以属性表 87 结尾
+        let resp = handle_datagram(&c, &p, &read_req(OT_DEVICE, 1001, PROP_PROPERTY_LIST))
+            .expect("应当回属性表");
+        assert_eq!(&resp[6..9], &[0x30, 0x01, 0x0C], "ComplexACK");
+        let pos = resp.iter().position(|b| *b == 0x3E).expect("要有起始标签");
+        assert_eq!(resp[pos + 1], 0x91, "第一个元素是 Enumerated(75)");
+        assert_eq!(resp[pos + 2], PROP_OBJECT_IDENTIFIER as u8);
+        assert!(has_app_id(&resp, PROP_PROPERTY_LIST), "属性表里要自证拥有 371");
+
+        // 服务位串：bit12/14/15 置 1（readProperty / RPM / writeProperty）
+        let resp = handle_datagram(&c, &p, &read_req(OT_DEVICE, 1001, PROP_PROTOCOL_SERVICES_SUPPORTED))
+            .expect("应当回服务位串");
+        let pos = resp.iter().position(|b| *b == 0x3E).expect("要有起始标签");
+        // BitString、长度 6（1 字节未用位数 + 5 字节数据），40 位刚好用完 → 未用位数 0
+        assert_eq!(resp[pos + 1], 0x85);
+        assert_eq!(resp[pos + 2], 6);
+        assert_eq!(resp[pos + 3], 0);
+        // bit12(readProperty)=0x08、bit14(RPM)=0x02、bit15(writeProperty)=0x01 → 0x0B
+        assert_eq!(resp[pos + 4], 0x00);
+        assert_eq!(resp[pos + 5], 0x0B);
+    }
+
+    /// 属性表的下标语义：0 = 个数，带下标 = 第 n 个元素，越界回 invalid-array-index
+    #[test]
+    fn property_list_array_index() {
+        let ids = device_property_list();
+        // 下标 0 返回个数
+        let n = app_prop_array(&ids, Some(0)).unwrap();
+        assert_eq!(n[0] & 0xF0, TAG_UNSIGNED << 4);
+        // 第 1 个元素
+        let first = app_prop_array(&ids, Some(1)).unwrap();
+        assert_eq!(first[0] & 0xF0, TAG_ENUM << 4);
+        assert_eq!(first[1], ids[0] as u8);
+        // 越界
+        assert!(app_prop_array(&ids, Some(9999)).is_err());
     }
 }

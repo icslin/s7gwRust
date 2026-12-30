@@ -78,7 +78,21 @@ pub const PROP_OBJECT_TYPE: u32 = 79;
 pub const PROP_OUT_OF_SERVICE: u32 = 81;
 pub const PROP_POLARITY: u32 = 84;
 pub const PROP_PRESENT_VALUE: u32 = 85;
+/// 属性表：客户端（YABE、Desigo 等）靠它列出对象有哪些属性，没有它属性面板是空的（v0.12.8）
+/// 注意：ASHRAE 135 里 property-list = 371（87 是 priority-array，v0.12.12 修正）
+pub const PROP_PROPERTY_LIST: u32 = 371;
+/// 设备支持的对象类型位串（v0.12.8）
+pub const PROP_PROTOCOL_OBJECT_TYPES_SUPPORTED: u32 = 96;
+/// 设备支持的服务位串：客户端据此判断"能不能写"（v0.12.8）
+pub const PROP_PROTOCOL_SERVICES_SUPPORTED: u32 = 97;
 pub const PROP_PROTOCOL_VERSION: u32 = 98;
+/// 「读全部属性」的通配属性号，只用于 ReadPropertyMultiple（v0.12.8）
+/// 注意：ASHRAE 135 里 all = 8（v0.12.12 修正，原来错写成 4194303）
+pub const PROP_ALL: u32 = 8;
+/// 「读必选属性」，同样只用于 RPM（v0.12.9）；标准值 105
+pub const PROP_REQUIRED: u32 = 105;
+/// 「读可选属性」，本网关没有可选属性，按标准回空列表（v0.12.9）；标准值 80
+pub const PROP_OPTIONAL: u32 = 80;
 pub const PROP_SEGMENTATION_SUPPORTED: u32 = 107;
 pub const PROP_STATUS_FLAGS: u32 = 111;
 pub const PROP_SYSTEM_STATUS: u32 = 112;
